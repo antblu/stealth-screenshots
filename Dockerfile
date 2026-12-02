@@ -17,9 +17,10 @@ COPY configuration.yaml system_prompt.txt nanokvm_system_prompt.txt ./
 
 RUN pip install --no-cache-dir . && rm -rf build *.egg-info
 
-RUN useradd --create-home --shell /bin/bash appuser \
+RUN groupadd --gid 65532 appuser \
+    && useradd --uid 65532 --gid 65532 --create-home --shell /usr/sbin/nologin appuser \
     && chown -R appuser:appuser /app
-USER appuser
+USER 65532:65532
 
 EXPOSE 8000
 
