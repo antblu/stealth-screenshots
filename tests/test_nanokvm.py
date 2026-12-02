@@ -22,6 +22,17 @@ from app.storage.repository import InMemoryQuestionRepository
 from tests.conftest import make_question_jpeg
 
 
+class StaticOnIdleStream(httpx.AsyncByteStream):
+    def __init__(self, frames: asyncio.Queue[bytes]) -> None:
+        self.frames = frames
+
+    async def __aiter__(self):
+        while True:
+            jpeg = await self.frames.get()
+            part = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
+            yield part.encode() + jpeg + b"\r\n"
+
+
 @pytest.mark.parametrize("login_mode", ["plain", "encrypted"])
 async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, login_mode) -> None:
     password = tmp_path / "nano-password"
@@ -33,7 +44,7 @@ async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, lo
         "NANOKVM_USERNAME": "viewer",
         "NANOKVM_PASSWORD_FILE": str(password),
         "NANOKVM_LOGIN_MODE": login_mode,
-        "CAPTURE_INTERVAL": "5ms",
+        "CAPTURE_INTERVAL": "20ms",
         "LLM_ENDPOINT_URL": "https://llm.example.test/v1/chat/completions",
         "LLM_API_KEY_FILE": str(api_key),
         "LLM_SYSTEM_PROMPT": "Answer briefly.",
@@ -44,20 +55,19 @@ async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, lo
     config = load_config(load_dotenv=False)
     assert config.llm.model == "default"
     assert config.llm.resolve_system_prompt() == "Answer briefly."
-    assert config.detection.crop is not None
-    assert config.detection.crop.top == pytest.approx(96 / 1080)
+    assert config.detection.crop is None
 
     q1_text = ["Question 1: What is the capital of France?", "A) Berlin", "B) Paris"]
     blank = make_question_jpeg(["Welcome to Chapter 3."])
     q1 = make_question_jpeg(q1_text)
     duplicate = make_question_jpeg(q1_text, bg_color=(222, 230, 240))
     q2 = make_question_jpeg(["Question 2: Solve for x: 2x + 5 = 15"])
-    frames = (blank, blank, q1, q1, q1, duplicate, duplicate, q2, q2, q2)
     pending_frames: asyncio.Queue[bytes] = asyncio.Queue()
     login_count = 0
+    stream_count = 0
 
     async def nano_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal login_count
+        nonlocal login_count, stream_count
         if request.url.path == "/device/api/auth/login":
             credentials = json.loads(request.content)
             assert credentials["username"] == "viewer"
@@ -77,12 +87,10 @@ async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, lo
         if request.headers.get("Cookie") == "nano-kvm-token=session-1":
             return httpx.Response(401)
         assert request.headers.get("Cookie") == "nano-kvm-token=session-2"
-        jpeg = await pending_frames.get()
-        # A static KVM stream can pause here without ever sending a second boundary.
-        part = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n"
+        stream_count += 1
         return httpx.Response(
             200, headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame"},
-            content=part.encode() + jpeg,
+            stream=StaticOnIdleStream(pending_frames),
         )
 
     uploads = []
@@ -93,7 +101,7 @@ async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, lo
         image_url = payload["messages"][1]["content"][0]["image_url"]["url"]
         jpeg = decode_jpeg(base64.b64decode(image_url.split(",", 1)[1]))
         assert jpeg is not None
-        assert jpeg.shape[:2] == (400 - round(400 * 96 / 1080), 800)
+        assert jpeg.shape[:2] == (400, 800)
         uploads.append(payload)
         return httpx.Response(200, json={"choices": [{"message": {"content": "Answer"}}]})
 
@@ -108,19 +116,31 @@ async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, lo
         repository=InMemoryQuestionRepository(), metrics=metrics, model_name=config.llm.model,
     )
     source_task = asyncio.create_task(source.run())
+
+    async def wait_for_sample(jpeg: bytes):
+        async with asyncio.timeout(3):
+            while True:
+                frame = await buffer.get()
+                if frame.jpeg_bytes == jpeg:
+                    return frame
+
     try:
-        for index, expected_count in enumerate((0, 0, 0, 1, 1, 1, 1, 1, 2, 2)):
-            pending_frames.put_nowait(frames[index])
-            frame = await asyncio.wait_for(buffer.get(), timeout=3)
-            assert frame.jpeg_bytes == frames[index]
-            await worker.process_one(frame.frame_id, frame.jpeg_bytes)
+        for jpeg, expected_count in ((blank, 0), (q1, 1), (duplicate, 1), (q2, 2)):
+            previous_count = len(uploads)
+            pending_frames.put_nowait(jpeg)
+            for sample in range(3):
+                frame = await wait_for_sample(jpeg)
+                await worker.process_one(frame.frame_id, frame.jpeg_bytes)
+                if sample == 0:
+                    assert len(uploads) == previous_count
             assert len(uploads) == expected_count
     finally:
         source.stop()
-        pending_frames.put_nowait(q2)
         await source_task
         await llm.aclose()
 
     assert login_count == 2
+    assert stream_count == 1
+    assert metrics.frames_received == 4
     assert metrics.duplicates_skipped == 1
     assert metrics.llm_requests_succeeded == 2

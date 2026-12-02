@@ -12,6 +12,7 @@ from typing import Literal
 @dataclass(slots=True)
 class QuestionRecord:
     id: str
+    conversation_id: str
     frame_id: int
     detected_at: datetime
     status: Literal["pending", "completed", "failed"]
@@ -43,12 +44,14 @@ class InMemoryQuestionRepository:
         ocr_text: str,
         confidence: float,
         model: str,
+        conversation_id: str | None = None,
     ) -> QuestionRecord:
         with self._lock:
             self._seq += 1
             qid = f"q-{self._seq:06d}"
             record = QuestionRecord(
                 id=qid,
+                conversation_id=conversation_id or qid,
                 frame_id=frame_id,
                 detected_at=datetime.now(timezone.utc),
                 status="pending",

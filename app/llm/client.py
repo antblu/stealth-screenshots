@@ -36,6 +36,13 @@ class LLMResponse:
     response_completed_mono: float | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ChatView:
+    image_bytes: bytes
+    media_type: str
+    answer_text: str | None
+
+
 class _UploadTimingStream(httpx.AsyncByteStream):
     """Wraps an AsyncByteStream to timestamp transport-layer upload completion."""
 
@@ -65,6 +72,14 @@ def _infer_media_type(image_bytes: bytes) -> str:
     return "image/jpeg"
 
 
+def _image_part(image_bytes: bytes, media_type: str) -> dict[str, Any]:
+    encoded_image = base64.b64encode(image_bytes).decode("ascii")
+    return {
+        "type": "image_url",
+        "image_url": {"url": f"data:{media_type};base64,{encoded_image}"},
+    }
+
+
 def build_chat_payload(
     *,
     jpeg_bytes: bytes,
@@ -74,31 +89,31 @@ def build_chat_payload(
     stream: bool = False,
     max_tokens: int | None = None,
     image_media_type: str | None = None,
+    prior_views: tuple[ChatView, ...] = (),
 ) -> dict[str, Any]:
     """Construct the OpenAI-compatible multimodal Chat Completions payload."""
     media_type = image_media_type or _infer_media_type(jpeg_bytes)
-    encoded_image = base64.b64encode(jpeg_bytes).decode("ascii")
+    if prior_views:
+        system_prompt += (
+            "\n\nThe screenshots in this conversation are successive views of the same "
+            "question. Use earlier views for context and the newest view for newly visible "
+            "text or choices. Update the answer using the required output format."
+        )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    image_parts = []
+    for view in prior_views:
+        image_parts.append(_image_part(view.image_bytes, view.media_type))
+        if view.answer_text:
+            messages.append({"role": "user", "content": image_parts})
+            messages.append({"role": "assistant", "content": view.answer_text[:4096]})
+            image_parts = []
+    image_parts.append(_image_part(jpeg_bytes, media_type))
+    messages.append({"role": "user", "content": image_parts})
     payload: dict[str, Any] = {
         "model": model,
         "temperature": temperature,
         "stream": stream,
-        "messages": [
-            {
-                "role": "system",
-                "content": system_prompt,
-            },
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:{media_type};base64,{encoded_image}",
-                        },
-                    }
-                ],
-            },
-        ],
+        "messages": messages,
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
@@ -184,6 +199,7 @@ class MultimodalLLMClient:
         jpeg_bytes: bytes,
         *,
         image_media_type: str | None = None,
+        prior_views: tuple[ChatView, ...] = (),
         send_semaphore: asyncio.Semaphore | None = None,
         preacquired: bool = False,
     ) -> LLMResponse:
@@ -196,6 +212,7 @@ class MultimodalLLMClient:
             stream=self._config.stream,
             max_tokens=self._config.max_tokens,
             image_media_type=image_media_type,
+            prior_views=prior_views,
         )
         body_bytes = json.dumps(payload).encode("utf-8")
 

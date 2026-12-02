@@ -11,7 +11,8 @@ from rapidfuzz import fuzz
 from app.detection.visual import hamming_distance
 
 _WHITESPACE_RE = re.compile(r"\s+")
-_NOISE_RE = re.compile(r"[^\w\s?.,:;()+\-*/=<>^%$]")
+_NOISE_RE = re.compile(r"[^\w\s?.,:;()+\-*/=<>^%$±×÷≠≤≥−√]")
+_SIGNIFICANT_RE = re.compile(r"\d+|\b(?:not|except|least|most|false|true)\b|[+*×÷−±=<>≠≤≥]")
 
 
 def normalize_text(text: str) -> str:
@@ -50,8 +51,16 @@ class DuplicateDetector:
     def is_duplicate(self, normalized_text: str, phash: int | None = None) -> bool:
         """Check whether the candidate matches a recently processed question."""
         if normalized_text:
+            significant = _SIGNIFICANT_RE.findall(normalized_text)
             for prev in self._texts:
-                if text_similarity(normalized_text, prev) >= self._similarity_threshold:
+                if prev == normalized_text:
+                    return True
+                if (
+                    self._similarity_threshold < 100
+                    and significant == _SIGNIFICANT_RE.findall(prev)
+                    and fuzz.ratio(normalized_text, prev, score_cutoff=self._similarity_threshold)
+                    >= self._similarity_threshold
+                ):
                     return True
         elif phash is not None:
             for prev_hash in self._phashes:

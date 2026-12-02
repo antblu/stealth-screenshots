@@ -21,6 +21,7 @@ router = APIRouter()
 def _to_schema(record: QuestionRecord) -> QuestionResponse:
     return QuestionResponse(
         id=record.id,
+        conversation_id=record.conversation_id,
         frame_id=record.frame_id,
         detected_at=record.detected_at,
         completed_at=record.completed_at,

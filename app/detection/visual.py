@@ -359,6 +359,14 @@ def compute_changed_fraction(
     return float(np.mean(diff > pixel_delta))
 
 
+def text_detail_changed(gray_a: np.ndarray, gray_b: np.ndarray) -> bool:
+    """Detect small changes concentrated in a tile, such as one changed digit."""
+    changed = np.abs(gray_a - gray_b) > 25
+    height, width = changed.shape
+    tiles = changed.reshape(height // 32, 32, width // 32, 32)
+    return bool(np.any(tiles.sum(axis=(1, 3)) >= 10))
+
+
 def frames_similar(
     phash_a: int,
     phash_b: int,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 import httpx
@@ -46,6 +47,7 @@ class MjpegClient:
         delay = self._config.reconnect_delay
 
         while not self._stop_event.is_set():
+            previous_frame_count = self._metrics.frames_received
             try:
                 await self._consume_once()
                 delay = self._config.reconnect_delay
@@ -56,6 +58,8 @@ class MjpegClient:
                 self.connected = False
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("MJPEG stream error: %s", self.last_error)
+                if self._metrics.frames_received > previous_frame_count:
+                    delay = self._config.reconnect_delay
 
             if self._stop_event.is_set() or not self._config.reconnect:
                 break
@@ -88,31 +92,24 @@ class MjpegClient:
         async with httpx.AsyncClient(**client_kwargs) as client:
             nano = self._config.nanokvm
             if nano is None:
-                await self._read_stream(client)
+                await self._read_stream(client, sample_interval=self._config.sample_interval)
                 return
 
             if nano.username:
                 await login(client, nano, self._config.url)
-            loop = asyncio.get_running_loop()
             interval = nano.capture_interval.total_seconds()
-            while not self._stop_event.is_set():
-                next_capture = loop.time() + interval
-                try:
-                    await self._read_stream(client, single_frame=True)
-                except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code != 401 or not nano.username:
-                        raise
-                    self.connected = False
-                    await login(client, nano, self._config.url)
-                    await self._read_stream(client, single_frame=True)
-                try:
-                    await asyncio.wait_for(
-                        self._stop_event.wait(), timeout=max(0, next_capture - loop.time())
-                    )
-                except TimeoutError:
-                    pass
+            try:
+                await self._read_stream(client, sample_interval=interval)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 401 or not nano.username:
+                    raise
+                self.connected = False
+                await login(client, nano, self._config.url)
+                await self._read_stream(client, sample_interval=interval)
 
-    async def _read_stream(self, client: httpx.AsyncClient, *, single_frame: bool = False) -> None:
+    async def _read_stream(
+        self, client: httpx.AsyncClient, *, sample_interval: float | None = None
+    ) -> None:
         async with client.stream(
             "GET", self._config.url, headers=self._config.headers or None
         ) as response:
@@ -123,7 +120,8 @@ class MjpegClient:
             content_type = response.headers.get("content-type", "")
             boundary = extract_boundary(content_type)
             parser_limit = self._config.max_buffer_bytes
-            if single_frame:
+            is_nanokvm = self._config.nanokvm is not None
+            if is_nanokvm:
                 if content_type.split(";", 1)[0].strip().lower() != "multipart/x-mixed-replace" or not boundary:
                     raise ValueError("Expected a multipart NanoKVM MJPEG stream")
                 parser_limit = min(parser_limit, MAX_FRAME_BYTES + 64 * 1024)
@@ -133,30 +131,51 @@ class MjpegClient:
                 validate_decode=False,  # The detector decodes the frames it consumes.
             )
 
-            async for chunk in response.aiter_bytes():
-                if self._stop_event.is_set():
-                    break
-                previous_malformed = parser.malformed_frames
-                frames = parser.feed(chunk)
-                if parser.malformed_frames > previous_malformed:
-                    self._metrics.inc(
-                        "malformed_frames", parser.malformed_frames - previous_malformed
-                    )
-                for jpeg_bytes in frames:
-                    if single_frame and len(jpeg_bytes) > MAX_FRAME_BYTES:
-                        raise ValueError("NanoKVM frame exceeds 4 MiB")
-                    self._publish_frame(jpeg_bytes)
-                    if single_frame:
-                        return
+            latest: tuple[bytes, float] | None = None
+            first_frame = asyncio.Event()
 
-            self.connected = False
-            if single_frame and not self._stop_event.is_set():
-                raise ValueError("NanoKVM stream ended before a JPEG frame arrived")
+            async def read_frames() -> None:
+                nonlocal latest
+                async for chunk in response.aiter_bytes():
+                    previous_malformed = parser.malformed_frames
+                    for jpeg_bytes in parser.feed(chunk):
+                        if is_nanokvm and len(jpeg_bytes) > MAX_FRAME_BYTES:
+                            raise ValueError("NanoKVM frame exceeds 4 MiB")
+                        frame = (jpeg_bytes, time.perf_counter())
+                        self._metrics.inc("frames_received")
+                        self._metrics.set_value("last_frame_at", datetime.now(timezone.utc))
+                        if sample_interval is None or latest is None:
+                            self._publish_frame(*frame)
+                        latest = frame
+                        first_frame.set()
+                    if parser.malformed_frames > previous_malformed:
+                        self._metrics.inc("malformed_frames", parser.malformed_frames - previous_malformed)
 
-    def _publish_frame(self, jpeg_bytes: bytes) -> None:
+            async def sample_frames(interval: float) -> None:
+                await first_frame.wait()
+                while True:
+                    await asyncio.sleep(interval)
+                    # Change-only streams can pause after one JPEG on a static screen.
+                    if latest is not None:
+                        self._publish_frame(*latest)
+
+            reader = asyncio.create_task(read_frames())
+            stopped = asyncio.create_task(self._stop_event.wait())
+            tasks = [reader, stopped]
+            if sample_interval is not None:
+                tasks.append(asyncio.create_task(sample_frames(sample_interval)))
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    await task
+            finally:
+                self.connected = False
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _publish_frame(self, jpeg_bytes: bytes, arrived_mono: float) -> None:
         previous_dropped = self._buffer.dropped_count
-        self._buffer.push_nowait(jpeg_bytes)
-        self._metrics.inc("frames_received")
-        self._metrics.set_value("last_frame_at", datetime.now(timezone.utc))
+        self._buffer.push_nowait(jpeg_bytes, arrived_mono=arrived_mono)
         if self._buffer.dropped_count > previous_dropped:
             self._metrics.inc("frames_dropped")

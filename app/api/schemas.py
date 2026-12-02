@@ -28,6 +28,7 @@ class StatusResponse(BaseModel):
 
 class QuestionResponse(BaseModel):
     id: str
+    conversation_id: str
     frame_id: int
     detected_at: datetime
     completed_at: datetime | None

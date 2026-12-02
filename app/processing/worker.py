@@ -10,12 +10,21 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.detection.state import QuestionDetector
-from app.llm.client import LLMClientError, MultimodalLLMClient
+from app.llm.client import ChatView, LLMClientError, MultimodalLLMClient
 from app.metrics import MetricsRegistry
 from app.source.buffer import BoundedFrameBuffer
 from app.storage.repository import InMemoryQuestionRepository
 
 logger = logging.getLogger(__name__)
+
+_MAX_PRIOR_VIEWS = 3
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedView:
+    record_id: str
+    payload_bytes: bytes
+    media_type: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +39,7 @@ class SubmissionItem:
     accepted_mono: float
     prepared_mono: float
     enqueued_mono: float
+    prior_views: tuple[CapturedView, ...]
 
 
 class ProcessingWorker:
@@ -61,6 +71,7 @@ class ProcessingWorker:
         self._in_flight_tasks: set[asyncio.Task[None]] = set()
         self._in_flight_records: dict[asyncio.Task[None], str] = {}
         self._stop_event = asyncio.Event()
+        self._conversation_views: list[CapturedView] = []
         self.processing_active: bool = False
 
         self._metrics.set_value(
@@ -182,9 +193,15 @@ class ProcessingWorker:
         self._metrics.set_value("in_flight_llm_requests", len(self._in_flight_tasks))
 
         try:
+            prior_views = []
+            for view in item.prior_views:
+                record = self._repository.get_by_id(view.record_id)
+                answer = record.answer_text if record is not None else None
+                prior_views.append(ChatView(view.payload_bytes, view.media_type, answer))
             llm_response = await self._llm_client.answer_question(
                 item.payload_bytes,
                 image_media_type=item.media_type,
+                prior_views=tuple(prior_views),
                 send_semaphore=self._send_semaphore if preacquired else None,
                 preacquired=preacquired,
             )
@@ -230,7 +247,7 @@ class ProcessingWorker:
         """Analyze a single frame serially and enqueue accepted questions for LLM submission."""
         frame_arrived = arrived_mono if arrived_mono is not None else time.perf_counter()
         result = await asyncio.to_thread(self._detector.evaluate_frame, jpeg_bytes)
-        self._metrics.inc("frames_analyzed")
+        self._metrics.record_detection(result.reason, used_ocr_fallback=result.used_ocr_fallback)
         if result.ocr_ms is not None:
             self._metrics.record_latency("ocr_ms", result.ocr_ms)
         if result.reason == "invalid_image":
@@ -252,7 +269,8 @@ class ProcessingWorker:
         )
 
         logger.info(
-            "New question detected (frame %d, confidence=%.2f)",
+            "%s (frame %d, confidence=%.2f)",
+            "Question follow-up detected" if result.is_followup else "New question detected",
             frame_id,
             result.confidence,
         )
@@ -260,17 +278,28 @@ class ProcessingWorker:
         self._metrics.inc("questions_detected")
         self._metrics.set_value("last_question_at", datetime.now(timezone.utc))
 
+        if not result.is_followup:
+            self._conversation_views.clear()
+
+        prior_views = tuple(self._conversation_views)
         record = self._repository.create_pending(
             frame_id=frame_id,
             ocr_text=result.raw_text,
             confidence=result.confidence,
             model=self._model_name,
+            conversation_id=prior_views[0].record_id if prior_views else None,
         )
 
         payload_bytes = (
             result.cropped_jpeg_bytes
             if result.cropped_jpeg_bytes is not None
             else jpeg_bytes
+        )
+        # Keep the first view (usually the stem) and the most recent views.
+        if len(self._conversation_views) == _MAX_PRIOR_VIEWS:
+            del self._conversation_views[1]
+        self._conversation_views.append(
+            CapturedView(record.id, payload_bytes, result.upload_media_type)
         )
         item = SubmissionItem(
             record_id=record.id,
@@ -281,6 +310,7 @@ class ProcessingWorker:
             accepted_mono=accepted_mono,
             prepared_mono=prepared_mono,
             enqueued_mono=time.perf_counter(),
+            prior_views=prior_views,
         )
 
         if not self.processing_active:

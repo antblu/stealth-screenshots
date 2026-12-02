@@ -4,9 +4,9 @@ A lightweight, containerized Python 3.12+ application that consumes a continuous
 
 ## Architecture
 
-- **MJPEG Ingestion (`app/source/`)**: Persistent async `httpx` streaming client with multipart boundary detection, incremental JPEG extraction preserving original bytes, malformed-frame handling, bounded memory buffers, configurable auth headers, and exponential-backoff reconnection.
-- **Question Detection (`app/detection/`)**: Modular pipeline combining 64-bit DCT perceptual hashing (`pHash`), Structural Similarity Index (`SSIM`), frame stability verification, local RapidOCR or Tesseract, text normalization, heuristic question classification, and RapidFuzz sliding-window deduplication. Detection state is isolated from LLM request state.
-- **Multimodal LLM Client (`app/llm/`)**: Async `httpx` client posting base64-encoded JPEG data URLs directly to the configured Chat Completions endpoint with bounded retries and strict credential redaction.
+- **MJPEG Ingestion (`app/source/`)**: Persistent async `httpx` streaming client with multipart boundary detection, bounded frame buffering, and exponential-backoff reconnection. NanoKVM capture samples the latest frame and can establish stability when the device pauses on a static screen.
+- **Question Detection (`app/detection/`)**: Perceptual hashing, localized visual comparison, and frame stability checks gate local OCR. The default hybrid backend tries Tesseract first and falls back to RapidOCR when the first pass cannot identify a question or follow-up.
+- **Multimodal LLM Client (`app/llm/`)**: Chat Completions requests with bounded retries. Scrolling or opening an answer menu on the current question can send a follow-up with up to three earlier screenshots and their available answers. The endpoint must accept multiple images per conversation.
 - **Output HTTP API (`app/api/`)**: FastAPI server on port `8000` with public `/health` and bearer-authenticated `/status`, `/latest`, `/latest/text`, `/history`, `/questions/{id}`, and `/metrics`.
 
 ## Configuration
@@ -19,13 +19,25 @@ A lightweight, containerized Python 3.12+ application that consumes a continuous
    - `SERVER_TOKEN`: a separate bearer token for this application's HTTP API
 2. Adjust `configuration.yaml` or `system_prompt.txt` as needed without modifying source code.
 
-RapidOCR uses up to four CPU threads by default. Adjust `detection.ocr_threads` for the machine running the service. Keep the detection crop fitted to the question and answer choices so toolbars and timers outside it can change without triggering OCR. The default stability check requires two visually similar frames before OCR. Each accepted question passes text deduplication before entering the LLM queue.
+`detection.ocr_backend` accepts `hybrid`, `rapidocr`, and `tesseract`. For local hybrid operation, install Tesseract and the English language data. Adjust `detection.ocr_threads` to control RapidOCR's CPU threads. The default stability check requires two visually similar samples before OCR. The default sends the accepted MJPEG image directly. If you set a crop, make sure it includes prompts, choices, and expanded menus at every scroll position.
 
 ### NanoKVM
 
 Set `NANOKVM_URL` to the device's HTTP(S) base URL to use its built-in MJPEG stream. Set `NANOKVM_USERNAME` and `NANOKVM_PASSWORD` (or `NANOKVM_PASSWORD_FILE`) for an authenticated device. The default login mode is `encrypted`. Set `NANOKVM_LOGIN_MODE=plain` for firmware that uses plain web login.
 
-The NanoKVM source samples one frame per `CAPTURE_INTERVAL` (default `10s`). The stability check uses successive samples. At 1080p the default `detection.nanokvm_crop` excludes the top 96 pixels. Only a stable question that passes local OCR and text deduplication is queued for the LLM.
+The NanoKVM source uses one long-lived MJPEG connection and samples the newest frame every `CAPTURE_INTERVAL` (default `250ms`). Change an existing `CAPTURE_INTERVAL=10s` override to `250ms` to use the faster cadence.
+
+For a direct `MJPEG_URL` stream, the bundled `source.sample_interval` sets the same 0.25-second cadence. Set it to `null` in a custom YAML file to feed every received frame to detection.
+
+| Setting | Starting value |
+| --- | --- |
+| Video format and resolution | MJPEG at 1920×1080 |
+| MJPEG quality | High (80% on NanoKVM Cube and PCIe) |
+| Stream frame rate | 10 FPS on a wired LAN, or 5 FPS if bandwidth is tight |
+| Frame Difference Detection | Off on a wired LAN for the quickest update after idle. Enable it to save bandwidth if idle reconnects and wake-up delay are acceptable. |
+| Browser zoom | 125% to 150% if small text is difficult to read at 1080p |
+
+Try increasing the zoom or using the next JPEG quality setting when individual characters are blurry. Keep video and application capture settings separate. The hardware FPS controls network traffic, while `CAPTURE_INTERVAL` controls how frequently the app checks for changes. [Sipeed NanoKVM User Guide](https://github.com/sipeed/sipeed_wiki/blob/main/docs/hardware/en/kvm/NanoKVM/user_guide.md#resolution-frame-rate-and-image-quality-settings) · [NanoKVM PCIe quality settings](https://github.com/sipeed/sipeed_wiki/blob/main/docs/hardware/en/kvm/NanoKVM_PCIe/user_guide.md#resolution-format-frame-rate-and-image-quality-settings)
 
 Existing `LLM_ENDPOINT_URL`, `LLM_API_KEY_FILE`, and `LLM_SYSTEM_PROMPT` settings continue to work. For private HTTPS certificates, mount the PEM files and point `SSL_CERT_DIR` to their directory.
 
@@ -59,7 +71,7 @@ curl -H "Authorization: Bearer ${SERVER_TOKEN}" http://127.0.0.1:8000/history
 curl -H "Authorization: Bearer ${SERVER_TOKEN}" http://127.0.0.1:8000/metrics
 ```
 
-Use `ocr_p50_ms` and `ocr_p95_ms` to measure local OCR. `frame_to_upload_p50_ms` and `frame_to_upload_p95_ms` measure from receipt of the accepted frame to the first completed client upload for requests that returned an answer. The wait for the first stable frame pair and any upstream capture delay precede this measurement.
+Use `detection_reasons`, `ocr_fallbacks`, and `ocr_p95_ms` in `/metrics` to distinguish stability, OCR, deduplication, and follow-up decisions. Check `submission_queue_dropped` and `llm_requests_failed` for issues after detection. `frame_to_upload_p50_ms` and `frame_to_upload_p95_ms` measure from receipt of the accepted frame to the first completed client upload for requests that returned an answer. They can exclude the time between the first and second distinct frames and any upstream delay. Records in `/history` share a `conversation_id` when they are successive views of the same question.
 
 ## Testing
 

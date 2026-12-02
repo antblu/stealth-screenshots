@@ -32,13 +32,13 @@ class BoundedFrameBuffer:
         self._next_id: int = 1
         self.dropped_count: int = 0
 
-    def push_nowait(self, jpeg_bytes: bytes) -> FrameEnvelope:
+    def push_nowait(self, jpeg_bytes: bytes, *, arrived_mono: float | None = None) -> FrameEnvelope:
         """Enqueue a JPEG frame, dropping the oldest frame if at capacity."""
         envelope = FrameEnvelope(
             frame_id=self._next_id,
             jpeg_bytes=jpeg_bytes,
             received_at=datetime.now(timezone.utc),
-            arrived_mono=time.perf_counter(),
+            arrived_mono=time.perf_counter() if arrived_mono is None else arrived_mono,
         )
         self._next_id += 1
 

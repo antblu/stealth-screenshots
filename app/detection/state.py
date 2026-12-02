@@ -8,15 +8,17 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from app.config import DetectionConfig
-from app.detection.classifier import classify_question
+from app.detection.classifier import QuestionClassification, classify_question, content_lines
 from app.detection.ocr import OcrEngine, create_ocr_engine
 from app.detection.similarity import DuplicateDetector, normalize_text
 from app.detection.visual import (
+    compute_changed_fraction,
     compute_phash,
     crop_image,
     decode_jpeg,
     frames_similar,
     prepare_upload_image,
+    text_detail_changed,
     to_normalized_gray,
 )
 
@@ -36,6 +38,25 @@ class DetectionResult:
     prepared_mono: float | None = None
     used_wider_fallback: bool = False
     ocr_ms: float | None = None
+    used_ocr_fallback: bool = False
+    is_followup: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionView:
+    raw_text: str
+    normalized: str
+    lines: frozenset[str]
+    classification: QuestionClassification
+
+
+@dataclass(slots=True)
+class ActiveQuestion:
+    number: str | None
+    prompt: str
+    first_lines: frozenset[str]
+    last_lines: frozenset[str]
+    last_seen: float
 
 
 @dataclass
@@ -61,8 +82,14 @@ class QuestionDetector:
         ocr_engine: OcrEngine | None = None,
     ) -> None:
         self._config = config
+        backend = "tesseract" if config.ocr_backend == "hybrid" else config.ocr_backend
         self._ocr: OcrEngine = ocr_engine or create_ocr_engine(
-            config.ocr_backend, threads=config.ocr_threads
+            backend, threads=config.ocr_threads
+        )
+        self._fallback_ocr = (
+            create_ocr_engine("rapidocr", threads=config.ocr_threads)
+            if ocr_engine is None and config.ocr_backend == "hybrid"
+            else None
         )
         self._dedup = DuplicateDetector(
             window_size=config.dedup_window_size,
@@ -71,6 +98,46 @@ class QuestionDetector:
         )
         self.state = DetectionState()
         self._last_visual_frame: tuple[bytes, int] | None = None
+        self._active_question: ActiveQuestion | None = None
+        self._active_scene = False
+
+    def _recognize(self, engine: OcrEngine, image: np.ndarray) -> QuestionView:
+        text = engine.extract_text(image)
+        lines = content_lines(text)
+        return QuestionView(
+            raw_text=text,
+            normalized=normalize_text("\n".join(lines)),
+            lines=frozenset(filter(None, map(normalize_text, lines))),
+            classification=classify_question(
+                text,
+                min_confidence=self._config.min_question_confidence,
+                min_length=self._config.min_text_length,
+            ),
+        )
+
+    def _is_followup(self, view: QuestionView, now: float) -> bool:
+        active = self._active_question
+        if active is None or not view.normalized:
+            return False
+
+        classification = view.classification
+        if classification.number is not None and active.number is not None:
+            return classification.number == active.number
+
+        prompt = normalize_text(classification.prompt).rstrip("?.")
+        if prompt and active.prompt:
+            return prompt == active.prompt
+
+        overlap = view.lines & (active.first_lines | active.last_lines)
+        if len(overlap) >= 2 or any(len(line) >= 16 for line in overlap):
+            return True
+
+        # After a scroll, a choice list can remain visible while the stem is off-screen.
+        return not prompt and classification.choice_count >= 2 and now - active.last_seen <= 8
+
+    def _touch_active_scene(self) -> None:
+        if self._active_scene and self._active_question is not None:
+            self._active_question.last_seen = time.perf_counter()
 
     def evaluate_frame(self, jpeg_bytes: bytes) -> DetectionResult:
         """Analyze a JPEG frame and decide whether it contains a new question."""
@@ -82,6 +149,7 @@ class QuestionDetector:
         ):
             self.state.frames_analyzed += 1
             self.state.stable_count += 1
+            self._touch_active_scene()
             return DetectionResult(
                 should_process=False,
                 reason="scene_already_triggered",
@@ -105,7 +173,7 @@ class QuestionDetector:
 
         self.state.frames_analyzed += 1
         phash = compute_phash(image)
-        gray = to_normalized_gray(image)
+        gray = to_normalized_gray(image, size=(512, 512))
 
         if self._config.visual_change_detection:
             self._last_visual_frame = (jpeg_bytes, phash)
@@ -120,10 +188,17 @@ class QuestionDetector:
                 )
             else:
                 similar = False
+            if similar and self.state.scene_triggered and self._config.ocr_enabled:
+                assert self.state.last_gray is not None
+                similar = not text_detail_changed(gray, self.state.last_gray)
+            elif not similar and not self.state.scene_triggered and self.state.last_gray is not None:
+                # A blinking cursor or timer can change a global hash while a view settles.
+                similar = compute_changed_fraction(gray, self.state.last_gray, pixel_delta=25) <= 0.002
 
             if similar:
                 self.state.stable_count += 1
                 if self.state.scene_triggered:
+                    self._touch_active_scene()
                     return DetectionResult(
                         should_process=False,
                         reason="scene_already_triggered",
@@ -134,6 +209,7 @@ class QuestionDetector:
                 self.state.last_gray = gray
                 self.state.stable_count = 1
                 self.state.scene_triggered = False
+                self._active_scene = False
 
             if (
                 self._config.stability_check
@@ -152,19 +228,27 @@ class QuestionDetector:
         normalized = ""
         confidence = 1.0
         ocr_ms = None
+        used_ocr_fallback = False
+        followup = False
+        view = None
 
         if self._config.ocr_enabled:
-            ocr_started_mono = time.perf_counter()
-            raw_text = self._ocr.extract_text(image)
-            ocr_ms = (time.perf_counter() - ocr_started_mono) * 1000.0
-            normalized = normalize_text(raw_text)
-            classification = classify_question(
-                raw_text,
-                min_confidence=self._config.min_question_confidence,
-                min_length=self._config.min_text_length,
-            )
-            confidence = classification.confidence
-            if not classification.is_question:
+            ocr_started = time.perf_counter()
+            view = self._recognize(self._ocr, image)
+            followup = self._is_followup(view, ocr_started)
+            if not (view.classification.is_question or followup) and self._fallback_ocr is not None:
+                used_ocr_fallback = True
+                alternative = self._recognize(self._fallback_ocr, image)
+                alternative_followup = self._is_followup(alternative, ocr_started)
+                if alternative_followup or alternative.classification.confidence > view.classification.confidence:
+                    view, followup = alternative, alternative_followup
+
+            ocr_ms = (time.perf_counter() - ocr_started) * 1000.0
+            raw_text, normalized = view.raw_text, view.normalized
+            confidence = view.classification.confidence
+            self._active_scene = followup
+            self._touch_active_scene()
+            if not (view.classification.is_question or followup):
                 return DetectionResult(
                     should_process=False,
                     reason="not_a_question",
@@ -173,6 +257,7 @@ class QuestionDetector:
                     confidence=confidence,
                     phash=phash,
                     ocr_ms=ocr_ms,
+                    used_ocr_fallback=used_ocr_fallback,
                 )
 
         if self._config.deduplication and self._dedup.is_duplicate(
@@ -188,6 +273,7 @@ class QuestionDetector:
                 phash=phash,
                 is_duplicate=True,
                 ocr_ms=ocr_ms,
+                used_ocr_fallback=used_ocr_fallback,
             )
 
         if self._config.deduplication:
@@ -195,6 +281,20 @@ class QuestionDetector:
 
         self.state.questions_detected += 1
         accepted_mono = time.perf_counter()
+        if view is not None:
+            classification = view.classification
+            prompt = normalize_text(classification.prompt).rstrip("?.")
+            active = self._active_question
+            if followup and active is not None:
+                active.number = active.number or classification.number
+                active.prompt = active.prompt or prompt
+                active.last_lines = view.lines
+                active.last_seen = accepted_mono
+            else:
+                self._active_question = ActiveQuestion(
+                    classification.number, prompt, view.lines, view.lines, accepted_mono
+                )
+            self._active_scene = True
         upload_bytes, upload_media_type, used_fallback = prepare_upload_image(
             full_image,
             detection_crop=self._config.crop,
@@ -204,7 +304,7 @@ class QuestionDetector:
         prepared_mono = time.perf_counter()
         return DetectionResult(
             should_process=True,
-            reason="new_question_detected",
+            reason="question_followup" if followup else "new_question_detected",
             raw_text=raw_text,
             normalized_text=normalized,
             confidence=confidence,
@@ -215,4 +315,6 @@ class QuestionDetector:
             prepared_mono=prepared_mono,
             used_wider_fallback=used_fallback,
             ocr_ms=ocr_ms,
+            used_ocr_fallback=used_ocr_fallback,
+            is_followup=followup,
         )

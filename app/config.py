@@ -18,6 +18,7 @@ _DURATION_UNITS = {
     "ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3,
     "s": 1, "m": 60, "h": 3600,
 }
+_DEFAULT_CAPTURE_INTERVAL = timedelta(milliseconds=250)
 
 
 def load_dotenv_if_present(dotenv_path: str | Path = ".env") -> None:
@@ -62,7 +63,7 @@ class NanoKvmConfig(BaseModel):
     username: str = ""
     password: SecretStr = SecretStr("")
     login_mode: Literal["encrypted", "plain"] = "encrypted"
-    capture_interval: timedelta = timedelta(seconds=10)
+    capture_interval: timedelta = _DEFAULT_CAPTURE_INTERVAL
 
     @model_validator(mode="after")
     def validate_capture_settings(self) -> NanoKvmConfig:
@@ -78,6 +79,7 @@ class SourceConfig(BaseModel):
     url: str
     headers: dict[str, str] = Field(default_factory=dict)
     nanokvm: NanoKvmConfig | None = None
+    sample_interval: float | None = Field(default=None, gt=0)
     connect_timeout: float = Field(default=10.0, gt=0)
     read_timeout: float = Field(default=30.0, gt=0)
     reconnect: bool = True
@@ -143,14 +145,14 @@ class UploadCropConfig(BaseModel):
 class DetectionConfig(BaseModel):
     visual_change_detection: bool = True
     ocr_enabled: bool = True
-    ocr_backend: Literal["rapidocr", "tesseract"] = "rapidocr"
+    ocr_backend: Literal["hybrid", "rapidocr", "tesseract"] = "hybrid"
     ocr_threads: int = Field(default=4, ge=1, le=64)
     stability_check: bool = True
     deduplication: bool = True
     phash_threshold: int = Field(default=4, ge=0, le=64)
     ssim_threshold: float = Field(default=0.985, ge=0.0, le=1.0)
     stability_frames: int = Field(default=2, ge=1, le=20)
-    text_similarity_threshold: float = Field(default=92.0, ge=0.0, le=100.0)
+    text_similarity_threshold: float = Field(default=100.0, ge=0.0, le=100.0)
     dedup_window_size: int = Field(default=50, ge=1, le=1000)
     min_question_confidence: float = Field(default=0.4, ge=0.0, le=1.0)
     min_text_length: int = Field(default=8, ge=1)
@@ -321,7 +323,10 @@ def _read_env_secret(name: str) -> str | None:
 
 
 def _capture_interval() -> timedelta:
-    raw = (os.getenv("CAPTURE_INTERVAL") or "10s").removeprefix("+")
+    raw = os.getenv("CAPTURE_INTERVAL")
+    if not raw:
+        return _DEFAULT_CAPTURE_INTERVAL
+    raw = raw.removeprefix("+")
     parts = _DURATION_PATTERN.findall(raw)
     if not parts or "".join(value + unit for value, unit in parts) != raw:
         raise ValueError("CAPTURE_INTERVAL must be a positive duration such as 10s")

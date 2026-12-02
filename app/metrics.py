@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Any
 
@@ -31,6 +31,8 @@ class MetricsRegistry:
         self.malformed_frames: int = 0
         self.reconnects: int = 0
         self.frames_analyzed: int = 0
+        self._detection_reasons: Counter[str] = Counter()
+        self._ocr_fallbacks: int = 0
         self.questions_detected: int = 0
         self.duplicates_skipped: int = 0
         self.submission_queue_dropped: int = 0
@@ -69,6 +71,12 @@ class MetricsRegistry:
             if bucket is not None:
                 bucket.append(max(0.0, float(value_ms)))
 
+    def record_detection(self, reason: str, *, used_ocr_fallback: bool) -> None:
+        with self._lock:
+            self.frames_analyzed += 1
+            self._detection_reasons[reason] += 1
+            self._ocr_fallbacks += int(used_ocr_fallback)
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             now = datetime.now(timezone.utc)
@@ -85,6 +93,8 @@ class MetricsRegistry:
                 "malformed_frames": self.malformed_frames,
                 "reconnects": self.reconnects,
                 "frames_analyzed": self.frames_analyzed,
+                "detection_reasons": dict(self._detection_reasons),
+                "ocr_fallbacks": self._ocr_fallbacks,
                 "questions_detected": self.questions_detected,
                 "duplicates_skipped": self.duplicates_skipped,
                 "submission_queue_dropped": self.submission_queue_dropped,

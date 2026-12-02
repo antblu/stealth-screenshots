@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 from app.config import DetectionConfig
 from app.detection.classifier import classify_question
-from app.detection.similarity import normalize_text, text_similarity
+from app.detection.similarity import DuplicateDetector, normalize_text, text_similarity
 from app.detection.state import QuestionDetector
 from app.detection.visual import compute_phash, compute_ssim, decode_jpeg, hamming_distance, to_normalized_gray
 from tests.conftest import FakeOcrEngine, make_question_jpeg
@@ -41,12 +43,51 @@ def test_question_classifier() -> None:
     non_q = classify_question("Welcome to Chapter 3.")
     assert non_q.is_question is False
 
+    assert classify_question("Match each term with its definition.").is_question
+    statement = classify_question("Q07/20\nWater boils at a lower temperature at high altitude.")
+    assert statement.is_question and statement.number == "7"
+    assert not classify_question("Question 7\nNext\nTime remaining: 05:42").is_question
+
 
 def test_text_normalization_and_similarity() -> None:
     a = normalize_text("Question 1:  What is 2 + 2?\n")
     b = normalize_text("question 1: what is 2 + 2?")
     assert a == b
     assert text_similarity(a, b) == 100.0
+
+
+def test_fuzzy_dedup_keeps_similar_questions_with_different_numbers_or_qualifiers() -> None:
+    dedup = DuplicateDetector(similarity_threshold=85)
+    first = normalize_text("Which of the following numbers is divisible by 7 without a remainder?")
+    dedup.record(first)
+    assert dedup.is_duplicate(first)
+    assert not dedup.is_duplicate(first.replace("7", "8"))
+    assert not dedup.is_duplicate(first.replace("is divisible", "is not divisible"))
+
+
+def test_small_digit_change_reaches_ocr_even_when_global_view_is_similar() -> None:
+    common = [
+        "Learning portal     Dashboard     Practice assignment",
+        "Unit 4 | Electricity and motion",
+        "Check your answer and submit once finished",
+    ]
+    prompts = [f"Find the value when resistance equals {number} ohms." for number in (83, 84)]
+    first, second = [
+        make_question_jpeg(
+            [*common, prompt, "A) 5    B) 10    C) 20    D) 40"],
+            width=1920, height=1080,
+        )
+        for prompt in prompts
+    ]
+    engine = Mock()
+    engine.extract_text.side_effect = prompts
+    detector = QuestionDetector(DetectionConfig(), ocr_engine=engine)
+
+    assert detector.evaluate_frame(first).reason == "awaiting_stability"
+    assert detector.evaluate_frame(first).should_process
+    assert detector.evaluate_frame(second).reason == "awaiting_stability"
+    result = detector.evaluate_frame(second)
+    assert result.should_process and not result.is_followup
 
 
 def test_detector_stability_and_deduplication() -> None:

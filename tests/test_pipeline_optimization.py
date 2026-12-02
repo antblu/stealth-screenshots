@@ -13,7 +13,7 @@ import pytest
 from app.config import CropConfig, DetectionConfig, LLMConfig, UploadCropConfig
 from app.detection.state import QuestionDetector
 from app.detection.visual import decode_jpeg, encode_image
-from app.llm.client import MultimodalLLMClient, build_chat_payload
+from app.llm.client import ChatView, MultimodalLLMClient, build_chat_payload
 from app.main import create_app
 from app.metrics import MetricsRegistry
 from app.processing.worker import ProcessingWorker
@@ -247,6 +247,68 @@ async def test_same_question_screen_changes_do_not_add_llm_requests() -> None:
     assert metrics.duplicates_skipped >= 1
     assert ocr.calls <= 4
     assert metrics.snapshot()["frame_to_upload_p50_ms"] is not None
+
+
+@pytest.mark.asyncio
+async def test_scrolled_and_dropdown_views_continue_the_current_question_chat() -> None:
+    stem = "Question 6: Which gas is released in photosynthesis?"
+    texts = [
+        stem,
+        stem + "\nA) Carbon dioxide\nB) Oxygen",
+        "B) Oxygen\nC) Nitrogen\nD) Hydrogen",
+        stem.replace("Question 6", "Question 7"),
+    ]
+    frames = [
+        make_question_jpeg(text.splitlines(), bg_color=(shade, shade, shade))
+        for text, shade in zip(texts, (255, 225, 195, 165))
+    ]
+    mapping = {}
+    for jpeg, text in zip(frames, texts):
+        image = decode_jpeg(jpeg)
+        assert image is not None
+        mapping[int(image.mean())] = text
+    config = make_test_config(stability_frames=1)
+    repo = InMemoryQuestionRepository()
+    metrics = MetricsRegistry()
+    requests = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content)["messages"])
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"Answer {len(requests)}"}}]})
+
+    async with MultimodalLLMClient(config.llm, "Answer briefly.", transport=httpx.MockTransport(handle)) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(), repository=repo, metrics=metrics,
+            detector=QuestionDetector(config.detection, ocr_engine=FakeOcrEngine(mapping=mapping)),
+            llm_client=client, model_name=config.llm.model,
+        )
+        for frame_id, jpeg in enumerate(frames, start=1):
+            await worker.process_one(frame_id, jpeg)
+            await worker.process_one(frame_id, jpeg)
+
+    assert len(requests) == 4
+    assert [message["role"] for message in requests[2]] == ["system", "user", "assistant", "user", "assistant", "user"]
+    assert requests[2][2]["content"] == "Answer 1"
+    assert [message["role"] for message in requests[3]] == ["system", "user"]
+    for message, expected in zip(requests[2][1::2], frames):
+        image_url = message["content"][0]["image_url"]["url"]
+        assert base64.b64decode(image_url.split(",", 1)[1]) == expected
+    assert [record.conversation_id for record in reversed(repo.list_history())] == [
+        "q-000001", "q-000001", "q-000001", "q-000004",
+    ]
+    assert metrics.snapshot()["detection_reasons"]["question_followup"] == 2
+
+
+def test_pending_first_answer_does_not_prevent_followup_from_including_both_images() -> None:
+    payload = build_chat_payload(
+        jpeg_bytes=b"dropdown", model="vision", system_prompt="Answer.",
+        prior_views=(ChatView(b"prompt", "image/jpeg", None),),
+    )
+    assert [message["role"] for message in payload["messages"]] == ["system", "user"]
+    parts = payload["messages"][-1]["content"]
+    assert [base64.b64decode(part["image_url"]["url"].split(",", 1)[1]) for part in parts] == [
+        b"prompt", b"dropdown",
+    ]
 
 
 @pytest.mark.asyncio

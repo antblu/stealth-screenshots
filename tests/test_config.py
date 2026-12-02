@@ -34,11 +34,7 @@ def test_load_project_configuration_yaml(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cfg.source.url == "http://127.0.0.1:8080/stream"
     assert cfg.source.max_queue_size == 1
     assert cfg.detection.stability_check is True
-    assert cfg.detection.crop is not None
-    assert cfg.detection.crop.left == pytest.approx(0.26)
-    assert cfg.detection.crop.top == pytest.approx(0.06)
-    assert cfg.detection.crop.right == pytest.approx(0.74)
-    assert cfg.detection.crop.bottom == pytest.approx(1.0)
+    assert cfg.detection.crop is None
     assert cfg.llm.endpoint == "https://llm.example.com/v1/chat/completions"
     assert cfg.llm.model == "gemma-4-E4B-it-GGUF:UD-Q4_K_XL"
     assert cfg.server.port == 8000

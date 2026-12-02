@@ -5,24 +5,14 @@ source:
   read_timeout: 30
   reconnect: true
   max_queue_size: 1
+  sample_interval: 0.25
 
 detection:
   visual_change_detection: true
   ocr_enabled: true
-  ocr_backend: rapidocr
+  ocr_backend: hybrid
   stability_check: true
   deduplication: true
-  crop:
-    left: 0.26
-    top: 0.06
-    right: 0.74
-    bottom: 1.0
-    max_dim: 1024
-    jpeg_quality: 75
-  nanokvm_crop:
-    top: 0.0888888889
-    max_dim: 1920
-    jpeg_quality: 90
 
 llm:
   endpoint: "${LLM_ENDPOINT}"

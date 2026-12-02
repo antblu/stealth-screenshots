@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import subprocess
 from typing import TYPE_CHECKING, Protocol
 
 import cv2
 import numpy as np
-import pytesseract
 
 if TYPE_CHECKING:
     from rapidocr import RapidOCR
@@ -37,7 +37,10 @@ class RapidOcrEngine:
 
             self._engine = RapidOCR(params={
                 "EngineConfig.onnxruntime.intra_op_num_threads": self._threads,
+                "Global.use_cls": False,
                 "Global.log_level": "warning",
+                "Det.limit_type": "max",
+                "Det.limit_side_len": 1600,
             })
         return self._engine
 
@@ -53,7 +56,7 @@ class RapidOcrEngine:
 
 
 class TesseractOcrEngine:
-    """Local OCR using pytesseract and OpenCV preprocessing."""
+    """Local OCR using Tesseract and OpenCV preprocessing."""
 
     def __init__(self, lang: str = "eng", psm: int = 6) -> None:
         self._lang = lang
@@ -86,14 +89,17 @@ class TesseractOcrEngine:
             return ""
 
         processed = self.preprocess(image)
-        config = f"--psm {self._psm}"
+        height, width = processed.shape
+        # A binary grayscale image over stdin keeps the container filesystem read-only.
+        image_bytes = f"P5\n{width} {height}\n255\n".encode("ascii") + processed.tobytes()
         try:
-            text = pytesseract.image_to_string(
-                processed, lang=self._lang, config=config
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", self._lang, "--psm", str(self._psm)],
+                input=image_bytes, capture_output=True, timeout=3, check=True,
             )
-            return text.strip()
-        except Exception as exc:
-            logger.warning("OCR extraction failed: %s", exc)
+            return result.stdout.decode("utf-8", errors="replace").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Tesseract extraction failed: %s", type(exc).__name__)
             return ""
 
 

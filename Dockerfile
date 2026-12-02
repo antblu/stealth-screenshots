@@ -21,6 +21,7 @@ RUN groupadd --gid 65532 appuser \
     && useradd --uid 65532 --gid 65532 --create-home --shell /usr/sbin/nologin appuser \
     && chown -R appuser:appuser /app
 USER 65532:65532
+ENV OMP_THREAD_LIMIT=2
 
 EXPOSE 8000
 
