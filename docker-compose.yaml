@@ -9,8 +9,8 @@ services:
         required: false
     environment:
       MJPEG_URL: ${MJPEG_URL:-http://host.docker.internal:8080/stream}
-      LLM_ENDPOINT: ${LLM_ENDPOINT:?Set LLM_ENDPOINT in .env}
-      LLM_MODEL: ${LLM_MODEL:?Set LLM_MODEL in .env}
+      LLM_ENDPOINT: ${LLM_ENDPOINT:-${LLM_ENDPOINT_URL:-}}
+      LLM_MODEL: ${LLM_MODEL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
       SERVER_TOKEN: ${SERVER_TOKEN:-}
     ports:

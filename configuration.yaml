@@ -19,12 +19,17 @@ detection:
     bottom: 1.0
     max_dim: 1024
     jpeg_quality: 75
+  nanokvm_crop:
+    top: 0.0888888889
+    max_dim: 1920
+    jpeg_quality: 90
 
 llm:
   endpoint: "${LLM_ENDPOINT}"
   api_key: "${LLM_API_KEY}"
   model: "${LLM_MODEL}"
   system_prompt_file: "./system_prompt.txt"
+  nanokvm_system_prompt_file: "./nanokvm_system_prompt.txt"
   temperature: 0
   stream: false
   timeout: 60

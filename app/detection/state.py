@@ -70,23 +70,22 @@ class QuestionDetector:
             phash_threshold=config.phash_threshold,
         )
         self.state = DetectionState()
-        self._last_evaluated_frame: tuple[bytes, int] | None = None
+        self._last_visual_frame: tuple[bytes, int] | None = None
 
     def evaluate_frame(self, jpeg_bytes: bytes) -> DetectionResult:
         """Analyze a JPEG frame and decide whether it contains a new question."""
-        last_evaluated = self._last_evaluated_frame
+        last_frame = self._last_visual_frame
         if (
-            self._config.visual_change_detection
-            and self.state.scene_triggered
-            and last_evaluated is not None
-            and jpeg_bytes == last_evaluated[0]
+            self.state.scene_triggered
+            and last_frame is not None
+            and jpeg_bytes == last_frame[0]
         ):
             self.state.frames_analyzed += 1
             self.state.stable_count += 1
             return DetectionResult(
                 should_process=False,
                 reason="scene_already_triggered",
-                phash=last_evaluated[1],
+                phash=last_frame[1],
             )
 
         full_image = decode_jpeg(jpeg_bytes)
@@ -109,6 +108,7 @@ class QuestionDetector:
         gray = to_normalized_gray(image)
 
         if self._config.visual_change_detection:
+            self._last_visual_frame = (jpeg_bytes, phash)
             if self.state.last_phash is not None and self.state.last_gray is not None:
                 similar = frames_similar(
                     phash,
@@ -147,8 +147,6 @@ class QuestionDetector:
 
         # Mark scene as evaluated so we don't re-run OCR repeatedly on an idle slide.
         self.state.scene_triggered = True
-        if self._config.visual_change_detection:
-            self._last_evaluated_frame = (jpeg_bytes, phash)
 
         raw_text = ""
         normalized = ""

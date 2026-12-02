@@ -21,6 +21,14 @@ A lightweight, containerized Python 3.12+ application that consumes a continuous
 
 RapidOCR uses up to four CPU threads by default. Adjust `detection.ocr_threads` for the machine running the service. Keep the detection crop fitted to the question and answer choices so toolbars and timers outside it can change without triggering OCR. The default stability check requires two visually similar frames before OCR. Each accepted question passes text deduplication before entering the LLM queue.
 
+### NanoKVM
+
+Set `NANOKVM_URL` to the device's HTTP(S) base URL to use its built-in MJPEG stream. Set `NANOKVM_USERNAME` and `NANOKVM_PASSWORD` (or `NANOKVM_PASSWORD_FILE`) for an authenticated device. The default login mode is `encrypted`. Set `NANOKVM_LOGIN_MODE=plain` for firmware that uses plain web login.
+
+The NanoKVM source samples one frame per `CAPTURE_INTERVAL` (default `10s`). The stability check uses successive samples. At 1080p the default `detection.nanokvm_crop` excludes the top 96 pixels. Only a stable question that passes local OCR and text deduplication is queued for the LLM.
+
+Existing `LLM_ENDPOINT_URL`, `LLM_API_KEY_FILE`, and `LLM_SYSTEM_PROMPT` settings continue to work. For private HTTPS certificates, mount the PEM files and point `SSL_CERT_DIR` to their directory.
+
 ## Running Natively
 
 ```bash

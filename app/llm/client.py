@@ -15,6 +15,7 @@ import httpx
 
 from app.config import LLMConfig
 from app.metrics import MetricsRegistry
+from app.tls import mounted_ca_context
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +151,7 @@ class MultimodalLLMClient:
             pool_size = max(10, self._config.max_concurrent_requests * 2)
             client_kwargs: dict[str, Any] = {
                 "timeout": httpx.Timeout(self._config.timeout),
+                "verify": mounted_ca_context(),
                 "limits": httpx.Limits(
                     max_connections=pool_size,
                     max_keepalive_connections=pool_size,

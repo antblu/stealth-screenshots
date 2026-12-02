@@ -130,6 +130,26 @@ def test_rapidocr_extracts_clean_question_text() -> None:
     assert "Paris" in text
 
 
+def test_identical_visual_frames_skip_repeated_decode_and_ssim(monkeypatch) -> None:
+    from app.detection import state, visual
+
+    image = make_question_jpeg(["What is the capital of France?"])
+    # A JPEG comment changes the bytes while leaving the pixels alone.
+    with_comment = image[:2] + b"\xff\xfe\x00\x03x" + image[2:]
+    ocr = FakeOcrEngine(default_text="What is the capital of France?")
+    detector = QuestionDetector(DetectionConfig(stability_check=False), ocr_engine=ocr)
+    assert detector.evaluate_frame(image).should_process
+
+    def unexpected_analysis(*args):
+        raise AssertionError("Repeated frame ran expensive visual analysis")
+
+    monkeypatch.setattr(visual, "compute_ssim", unexpected_analysis)
+    assert detector.evaluate_frame(with_comment).reason == "scene_already_triggered"
+    monkeypatch.setattr(state, "decode_jpeg", unexpected_analysis)
+    assert detector.evaluate_frame(with_comment).reason == "scene_already_triggered"
+    assert ocr.calls == 1
+
+
 def test_detector_catches_localized_quiz_question_change() -> None:
     """Simulate a browser quiz where 80% of the page is static and only the question changes."""
     shared_header = [

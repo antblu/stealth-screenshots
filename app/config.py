@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+_DURATION_PATTERN = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
+_DURATION_UNITS = {
+    "ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3,
+    "s": 1, "m": 60, "h": 3600,
+}
 
 
 def load_dotenv_if_present(dotenv_path: str | Path = ".env") -> None:
@@ -48,10 +55,29 @@ def expand_env_vars(value: Any) -> Any:
     return value
 
 
+class NanoKvmConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    login_url: str
+    username: str = ""
+    password: SecretStr = SecretStr("")
+    login_mode: Literal["encrypted", "plain"] = "encrypted"
+    capture_interval: timedelta = timedelta(seconds=10)
+
+    @model_validator(mode="after")
+    def validate_capture_settings(self) -> NanoKvmConfig:
+        if bool(self.username) != bool(self.password.get_secret_value()):
+            raise ValueError("set both NANOKVM_USERNAME and NANOKVM_PASSWORD (or NANOKVM_PASSWORD_FILE)")
+        if self.capture_interval <= timedelta(0):
+            raise ValueError("CAPTURE_INTERVAL must be a positive duration such as 10s")
+        return self
+
+
 class SourceConfig(BaseModel):
     type: Literal["mjpeg"] = "mjpeg"
     url: str
     headers: dict[str, str] = Field(default_factory=dict)
+    nanokvm: NanoKvmConfig | None = None
     connect_timeout: float = Field(default=10.0, gt=0)
     read_timeout: float = Field(default=30.0, gt=0)
     reconnect: bool = True
@@ -231,4 +257,75 @@ def load_config(
 
     raw_data = yaml.safe_load(resolved_path.read_text(encoding="utf-8")) or {}
     expanded = expand_env_vars(raw_data)
-    return AppConfig.model_validate(expanded)
+    nano_url = os.getenv("NANOKVM_URL")
+    if nano_url:
+        _configure_nanokvm(expanded, nano_url)
+
+    llm = expanded.setdefault("llm", {})
+    if not llm.get("endpoint") and (endpoint := os.getenv("LLM_ENDPOINT_URL")):
+        llm["endpoint"] = endpoint
+    if nano_url and not llm.get("model"):
+        llm["model"] = "default"
+    if nano_url and (prompt_file := llm.get("nanokvm_system_prompt_file")):
+        llm["system_prompt_file"] = prompt_file
+    if os.getenv("LLM_API_KEY_FILE"):
+        llm["api_key"] = SecretStr(_read_env_secret("LLM_API_KEY") or "")
+    if prompt := os.getenv("LLM_SYSTEM_PROMPT"):
+        llm["system_prompt"] = prompt
+    config = AppConfig.model_validate(expanded)
+    if nano_url:
+        llm_url = urlsplit(config.llm.endpoint)
+        if llm_url.scheme != "https" or not llm_url.hostname or llm_url.username is not None or llm_url.fragment:
+            raise ValueError("LLM_ENDPOINT or LLM_ENDPOINT_URL must be an absolute HTTPS URL without credentials or a fragment")
+        key = config.llm.api_key.get_secret_value()
+        if not key or "\n" in key or "\r" in key:
+            raise ValueError("set a single-line LLM_API_KEY or LLM_API_KEY_FILE")
+    return config
+
+
+def _configure_nanokvm(config: dict[str, Any], nano_url: str) -> None:
+    base = urlsplit(nano_url)
+    if (
+        base.scheme not in ("http", "https")
+        or not base.hostname
+        or base.username is not None
+        or base.query
+        or base.fragment
+    ):
+        raise ValueError("NANOKVM_URL must be an HTTP(S) base URL without credentials, query, or fragment")
+    base_url = urlunsplit(base).rstrip("/")
+    source = config.setdefault("source", {})
+    source["url"] = f"{base_url}/api/stream/mjpeg"
+    source["nanokvm"] = NanoKvmConfig(
+        login_url=f"{base_url}/api/auth/login",
+        username=os.getenv("NANOKVM_USERNAME", ""),
+        password=SecretStr(_read_env_secret("NANOKVM_PASSWORD") or ""),
+        login_mode=os.getenv("NANOKVM_LOGIN_MODE") or "encrypted",
+        capture_interval=_capture_interval(),
+    )
+    detection = config.get("detection", {})
+    if "nanokvm_crop" in detection:
+        detection["crop"] = detection.pop("nanokvm_crop")
+
+
+def _read_env_secret(name: str) -> str | None:
+    value, path = os.getenv(name), os.getenv(f"{name}_FILE")
+    if not path:
+        return value
+    if value:
+        raise ValueError(f"set only one of {name} and {name}_FILE")
+    try:
+        return Path(path).read_text(encoding="utf-8").removesuffix("\n").removesuffix("\r")
+    except (OSError, UnicodeError):
+        raise ValueError(f"cannot read {name}_FILE") from None
+
+
+def _capture_interval() -> timedelta:
+    raw = (os.getenv("CAPTURE_INTERVAL") or "10s").removeprefix("+")
+    parts = _DURATION_PATTERN.findall(raw)
+    if not parts or "".join(value + unit for value, unit in parts) != raw:
+        raise ValueError("CAPTURE_INTERVAL must be a positive duration such as 10s")
+    try:
+        return timedelta(seconds=sum(float(value) * _DURATION_UNITS[unit] for value, unit in parts))
+    except OverflowError:
+        raise ValueError("CAPTURE_INTERVAL is out of range") from None

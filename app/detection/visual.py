@@ -372,6 +372,8 @@ def frames_similar(
     """Return True if two frames are visually similar within configured thresholds."""
     if hamming_distance(phash_a, phash_b) > phash_threshold:
         return False
+    if np.array_equal(gray_a, gray_b):
+        return True
     if compute_changed_fraction(gray_a, gray_b) > max_changed_fraction:
         return False
     return compute_ssim(gray_a, gray_b) >= ssim_threshold

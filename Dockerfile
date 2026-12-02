@@ -11,12 +11,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY pyproject.toml ./
+COPY pyproject.toml README.md ./
 COPY app ./app
-COPY configuration.yaml system_prompt.txt ./
+COPY configuration.yaml system_prompt.txt nanokvm_system_prompt.txt ./
 
-RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir .
+RUN pip install --no-cache-dir . && rm -rf build *.egg-info
 
 RUN useradd --create-home --shell /bin/bash appuser \
     && chown -R appuser:appuser /app
