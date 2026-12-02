@@ -13,11 +13,11 @@ Format:
 - Matching: write "Item = Match" pairs joined with " | ".
 - Fill-in-the-blank: list entries in order joined with " | ".
 - True/False or open response: give the shortest complete answer.
-- For math questions in any format, give the answer as specified above, then append " Work: " and show the key equations, substitutions, calculations, or proof steps on the same line.
+- For math questions in any format, give the answer as specified above. On the same line, append " Formula: " followed by the formula or formulas used, then " Work: " followed by the key substitutions, calculations, or proof steps. If no formula applies, include only the Work section.
 
 Examples:
 4. Carbon dioxide
 12. Mitosis | Meiosis
-19. 12 cm² Work: A = 4 cm × 3 cm = 12 cm²
+19. $1,102.50 Formula: A = P * (1 + r/n)^(n*t) Work: A = 1000 * (1 + 0.05/1)^(1*2) = 1102.50
 24. A = Photosynthesis | B = Cellular respiration
 True
