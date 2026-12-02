@@ -65,6 +65,19 @@ def test_fuzzy_dedup_keeps_similar_questions_with_different_numbers_or_qualifier
     assert not dedup.is_duplicate(first.replace("is divisible", "is not divisible"))
 
 
+def test_returning_to_an_earlier_question_updates_the_active_view() -> None:
+    first, second = "Question 1: What is 2 + 2?", "Question 2: What is 3 + 3?"
+    engine = Mock()
+    engine.extract_text.side_effect = [first, second, first, first]
+    detector = QuestionDetector(DetectionConfig(visual_change_detection=False), ocr_engine=engine)
+    first_frame, second_frame = [make_question_jpeg([text]) for text in (first, second)]
+    assert detector.evaluate_frame(first_frame).should_process
+    assert detector.evaluate_frame(second_frame).should_process
+    revisited = detector.evaluate_frame(first_frame)
+    assert revisited.should_process and not revisited.is_followup
+    assert detector.evaluate_frame(first_frame).is_duplicate
+
+
 def test_small_digit_change_reaches_ocr_even_when_global_view_is_similar() -> None:
     common = [
         "Learning portal     Dashboard     Practice assignment",

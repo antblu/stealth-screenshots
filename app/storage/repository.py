@@ -104,6 +104,10 @@ class InMemoryQuestionRepository:
         with self._lock:
             return self._records.get(question_id)
 
+    def get_latest(self) -> QuestionRecord | None:
+        with self._lock:
+            return self._records[self._order[-1]] if self._order else None
+
     def get_latest_completed(self) -> QuestionRecord | None:
         with self._lock:
             for qid in reversed(self._order):

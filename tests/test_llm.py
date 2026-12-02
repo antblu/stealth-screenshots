@@ -80,6 +80,7 @@ async def test_llm_client_posts_directly_and_retries_transient_errors() -> None:
         stream=False,
         max_retries=2,
         retry_backoff_base=0.01,
+        rate_limit_backoff_base=0.02,
     )
     metrics = MetricsRegistry()
     client = MultimodalLLMClient(
@@ -98,6 +99,8 @@ async def test_llm_client_posts_directly_and_retries_transient_errors() -> None:
     assert seen_bodies[0]["model"] == "gemma-4-E4B-it-GGUF:UD-Q4_K_XL"
     assert metrics.llm_requests_succeeded == 1
     assert metrics.llm_retries == 1
+    assert metrics.llm_http_attempts == 2
+    assert metrics.llm_rate_limited == 1
 
 
 @pytest.mark.asyncio

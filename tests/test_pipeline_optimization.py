@@ -13,7 +13,7 @@ import pytest
 from app.config import CropConfig, DetectionConfig, LLMConfig, UploadCropConfig
 from app.detection.state import QuestionDetector
 from app.detection.visual import decode_jpeg, encode_image
-from app.llm.client import ChatView, MultimodalLLMClient, build_chat_payload
+from app.llm.client import ChatView, LLMRequestSuperseded, MultimodalLLMClient, build_chat_payload
 from app.main import create_app
 from app.metrics import MetricsRegistry
 from app.processing.worker import ProcessingWorker
@@ -140,7 +140,6 @@ async def test_decoupled_worker_out_of_order_completion_and_latest_semantics() -
         )
         cfg.detection.crop = None
         cfg.llm.max_concurrent_requests = 2
-        cfg.llm.submission_queue_size = 8
 
         metrics = MetricsRegistry()
         buffer = BoundedFrameBuffer(max_size=1)
@@ -155,7 +154,6 @@ async def test_decoupled_worker_out_of_order_completion_and_latest_semantics() -
             metrics=metrics,
             model_name=cfg.llm.model,
             max_concurrent_requests=2,
-            submission_queue_size=8,
         )
 
         task = asyncio.create_task(worker.run())
@@ -311,47 +309,101 @@ def test_pending_first_answer_does_not_prevent_followup_from_including_both_imag
     ]
 
 
+@pytest.mark.parametrize("advance", [False, True])
+async def test_ten_dropdowns_keep_only_the_newest_pending_view(advance: bool) -> None:
+    cfg = make_test_config(stability_frames=1)
+    cfg.detection.visual_change_detection = False
+    ocr = FakeOcrEngine()
+    repo = InMemoryQuestionRepository()
+    metrics = MetricsRegistry()
+    seen = []
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    second_started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content)["messages"])
+        if len(seen) == 1:
+            first_started.set()
+            await release_first.wait()
+        else:
+            second_started.set()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "answer"}}]})
+
+    async with MultimodalLLMClient(cfg.llm, "Answer only.", transport=httpx.MockTransport(handler)) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(), repository=repo, metrics=metrics,
+            detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
+            llm_client=client, model_name=cfg.llm.model, followup_debounce=0.05,
+        )
+        task = asyncio.create_task(worker.run())
+        await asyncio.sleep(0)
+        try:
+            stem = "Question 6: Match each term with its definition."
+            ocr.default_text = stem
+            first = make_question_jpeg([stem])
+            await worker.process_one(1, first)
+            await asyncio.wait_for(first_started.wait(), timeout=1)
+
+            for index in range(1, 11):
+                ocr.default_text = f"{stem}\nDropdown {index}\nA) Mass\nB) Length"
+                newest = make_question_jpeg(ocr.default_text.splitlines())
+                await worker.process_one(index + 1, newest)
+            if advance:
+                ocr.default_text = "Question 7: What is the boiling point of water?"
+                newest = make_question_jpeg([ocr.default_text])
+                await worker.process_one(12, newest)
+
+            assert len(seen) == 1
+            assert worker.submission_queue_size == 1
+            assert metrics.submissions_superseded == (10 if advance else 9)
+            release_first.set()
+            await asyncio.wait_for(second_started.wait(), timeout=1)
+        finally:
+            release_first.set()
+            worker.stop()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    latest = repo.get_latest()
+    assert latest is not None and latest.status == "completed"
+    assert len(seen) == 2
+    roles = [message["role"] for message in seen[1]]
+    assert roles == (["system", "user"] if advance else ["system", "user", "assistant", "user"])
+    latest_url = seen[1][-1]["content"][-1]["image_url"]["url"]
+    assert base64.b64decode(latest_url.split(",", 1)[1]) == newest
+    assert latest.conversation_id == ("q-000012" if advance else "q-000001")
+
+
 @pytest.mark.asyncio
-async def test_retry_releases_send_slot_during_backoff() -> None:
-    # Even with max_concurrent_requests=1, when Q1 hits 429 and sleeps in backoff,
-    # Q2 must be able to use the released send slot immediately!
-    events: list[tuple[str, float]] = []
+async def test_429_pauses_new_views_and_abandons_the_obsolete_retry() -> None:
+    events: list[tuple[bytes, float]] = []
+    first_attempt = asyncio.Event()
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         img_url = body["messages"][1]["content"][0]["image_url"]["url"]
-        events.append((img_url[-12:], time.perf_counter()))
+        events.append((base64.b64decode(img_url.split(",", 1)[1]), time.perf_counter()))
         if len(events) == 1:
-            return httpx.Response(429, json={"error": "rate_limited"})
+            first_attempt.set()
+            return httpx.Response(429, headers={"Retry-After": "1"})
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     cfg = make_test_config()
-    cfg.llm.max_retries = 1
-    cfg.llm.retry_backoff_base = 0.25
-    cfg.llm.max_concurrent_requests = 1
-
-    client = MultimodalLLMClient(
-        cfg.llm, "Answer only.", transport=httpx.MockTransport(handler)
-    )
-    sem = asyncio.Semaphore(1)
     jpg1 = make_question_jpeg(["Q1?"], bg_color=(250, 250, 250))
     jpg2 = make_question_jpeg(["Q2?"], bg_color=(200, 200, 200))
-
-    await sem.acquire()
-    t1 = asyncio.create_task(
-        client.answer_question(jpg1, send_semaphore=sem, preacquired=True)
-    )
-    await asyncio.sleep(0.03)
-    # Q1 is now sleeping in 0.25s backoff; Q2 should acquire the slot immediately!
-    t0_q2 = time.perf_counter()
-    resp2 = await client.answer_question(jpg2, send_semaphore=sem, preacquired=False)
-    q2_elapsed = time.perf_counter() - t0_q2
-    resp1 = await t1
-    await client.aclose()
-
-    assert resp1.text == "ok"
+    superseded = asyncio.Event()
+    async with MultimodalLLMClient(cfg.llm, "Answer only.", transport=httpx.MockTransport(handler)) as client:
+        obsolete = asyncio.create_task(client.answer_question(jpg1, superseded=superseded))
+        await asyncio.wait_for(first_attempt.wait(), timeout=1)
+        superseded.set()
+        with pytest.raises(LLMRequestSuperseded) as exc:
+            await asyncio.wait_for(obsolete, timeout=0.5)
+        assert exc.value.attempted
+        resp2 = await asyncio.wait_for(client.answer_question(jpg2), timeout=3)
     assert resp2.text == "ok"
-    assert q2_elapsed < 0.15  # did not wait for Q1's 0.25s backoff
+    assert [image for image, _ in events] == [jpg1, jpg2]
+    assert events[1][1] - events[0][1] >= 0.98
 
 
 @pytest.mark.asyncio
@@ -366,7 +418,6 @@ async def test_queue_saturation_and_shutdown_leave_no_stranded_pending_records()
         cfg.detection.crop = None
         cfg.detection.deduplication = False
         cfg.llm.max_concurrent_requests = 1
-        cfg.llm.submission_queue_size = 1
 
         app = create_app(cfg, start_background=False)
         ctx = app.state.container
@@ -390,7 +441,7 @@ async def test_queue_saturation_and_shutdown_leave_no_stranded_pending_records()
             await ctx.worker.process_one(i + 1, jpg)
             await asyncio.sleep(0.02)
 
-        # At least one should have been dropped due to queue saturation (maxsize=1, conc=1)
+        # Older pending snapshots are displaced while the sender is busy.
         assert ctx.metrics.submission_queue_dropped >= 1
         assert ctx.metrics.questions_never_reached_endpoint >= 1
 

@@ -89,6 +89,35 @@ async def test_api_rejects_when_server_token_unconfigured() -> None:
         assert resp.status_code == 503
 
 
+async def test_live_answers_never_fall_back_to_an_older_question() -> None:
+    cfg = make_test_config()
+    app = create_app(cfg, start_background=False)
+    repo = app.state.container.repository
+    first = repo.create_pending(frame_id=1, ocr_text="Question 6?", confidence=0.9, model=cfg.llm.model)
+    current = repo.create_pending(frame_id=2, ocr_text="Question 7?", confidence=0.9, model=cfg.llm.model)
+    # The old generation finishes after the detector has advanced.
+    repo.mark_completed(first.id, answer_text="old answer", latency_ms=1000)
+    headers = {"Authorization": f"Bearer {cfg.server.bearer_token.get_secret_value()}"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        pending = await client.get("/latest", headers=headers)
+        assert pending.status_code == 202
+        assert pending.json()["id"] == current.id
+        assert pending.json()["status"] == "pending"
+        assert pending.json()["answer_text"] is None
+        for path in ("/", "/latest/text"):
+            text = await client.get(path, headers=headers)
+            assert text.status_code == 204 and text.content == b""
+            assert text.headers["Cache-Control"] == "no-store"
+
+        repo.mark_failed(current.id, error="HTTP 429")
+        failed = await client.get("/latest", headers=headers)
+        assert failed.json()["status"] == "failed"
+        assert (await client.get("/latest/text", headers=headers)).status_code == 204
+        old = await client.get(f"/questions/{first.id}", headers=headers)
+        assert old.json()["answer_text"] == "old answer"
+
+
 @pytest.mark.asyncio
 async def test_processing_worker_end_to_end() -> None:
     from app.detection.state import QuestionDetector

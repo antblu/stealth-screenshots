@@ -36,11 +36,14 @@ class MetricsRegistry:
         self.questions_detected: int = 0
         self.duplicates_skipped: int = 0
         self.submission_queue_dropped: int = 0
+        self.submissions_superseded: int = 0
         self.questions_never_reached_endpoint: int = 0
         self.submission_queue_size: int = 0
         self.submission_queue_capacity: int = 0
         self.in_flight_llm_requests: int = 0
         self.llm_requests_total: int = 0
+        self.llm_http_attempts: int = 0
+        self.llm_rate_limited: int = 0
         self.llm_requests_succeeded: int = 0
         self.llm_requests_failed: int = 0
         self.llm_retries: int = 0
@@ -98,6 +101,7 @@ class MetricsRegistry:
                 "questions_detected": self.questions_detected,
                 "duplicates_skipped": self.duplicates_skipped,
                 "submission_queue_dropped": self.submission_queue_dropped,
+                "submissions_superseded": self.submissions_superseded,
                 "questions_never_reached_endpoint": self.questions_never_reached_endpoint,
                 "submission_queue_size": self.submission_queue_size,
                 "submission_queue_capacity": self.submission_queue_capacity,
@@ -107,6 +111,8 @@ class MetricsRegistry:
                 ),
                 "in_flight_llm_requests": self.in_flight_llm_requests,
                 "llm_requests_total": self.llm_requests_total,
+                "llm_http_attempts": self.llm_http_attempts,
+                "llm_rate_limited": self.llm_rate_limited,
                 "llm_requests_succeeded": self.llm_requests_succeeded,
                 "llm_requests_failed": self.llm_requests_failed,
                 "llm_retries": self.llm_retries,

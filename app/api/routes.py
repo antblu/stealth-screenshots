@@ -16,6 +16,7 @@ from app.api.schemas import (
 from app.storage.repository import QuestionRecord
 
 router = APIRouter()
+_LIVE_HEADERS = {"Cache-Control": "no-store"}
 
 
 def _to_schema(record: QuestionRecord) -> QuestionResponse:
@@ -70,17 +71,22 @@ async def get_status(request: Request) -> StatusResponse:
 @router.get(
     "/latest",
     response_model=QuestionResponse,
+    responses={202: {"model": QuestionResponse}},
     dependencies=[Depends(require_bearer_token)],
     tags=["questions"],
 )
-async def get_latest(request: Request) -> QuestionResponse:
-    """Return the latest completed question and LLM response as JSON."""
-    record = request.app.state.container.repository.get_latest_completed()
+async def get_latest(request: Request, response: Response) -> QuestionResponse:
+    """Return the newest detected question, including its pending or failed status."""
+    record = request.app.state.container.repository.get_latest()
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="No completed question responses available yet",
+            detail="No question detected yet",
+            headers=_LIVE_HEADERS,
         )
+    response.headers.update(_LIVE_HEADERS)
+    if record.status == "pending":
+        response.status_code = status.HTTP_202_ACCEPTED
     return _to_schema(record)
 
 
@@ -88,7 +94,7 @@ async def get_latest(request: Request) -> QuestionResponse:
     "/",
     dependencies=[Depends(require_bearer_token)],
     tags=["questions"],
-    responses={200: {"content": {"text/plain": {}}}},
+    responses={200: {"content": {"text/plain": {}}}, 204: {"description": "Current answer unavailable"}},
 )
 @router.get(
     "/latest/text",
@@ -97,14 +103,17 @@ async def get_latest(request: Request) -> QuestionResponse:
     responses={200: {"content": {"text/plain": {}}}},
 )
 async def get_latest_text(request: Request) -> Response:
-    """Return only the generated text of the latest completed response as text/plain."""
-    record = request.app.state.container.repository.get_latest_completed()
-    if record is None or record.answer_text is None:
+    """Return the current question's answer text once it is available."""
+    record = request.app.state.container.repository.get_latest()
+    if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="No completed question responses available yet",
+            detail="No question detected yet",
+            headers=_LIVE_HEADERS,
         )
-    return Response(content=record.answer_text, media_type="text/plain; charset=utf-8")
+    if record.status != "completed" or record.answer_text is None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_LIVE_HEADERS)
+    return Response(content=record.answer_text, media_type="text/plain", headers=_LIVE_HEADERS)
 
 
 @router.get(

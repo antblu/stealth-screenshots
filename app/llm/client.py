@@ -6,9 +6,13 @@ import asyncio
 import base64
 import json
 import logging
+import math
+import random
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -25,6 +29,14 @@ _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 class LLMClientError(RuntimeError):
     """Raised when an LLM request fails without exposing credentials."""
+
+
+class LLMRequestSuperseded(Exception):
+    """A newer view arrived before the first send or before a retry."""
+
+    def __init__(self, *, attempted: bool) -> None:
+        super().__init__("superseded")
+        self.attempted = attempted
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +82,32 @@ def _infer_media_type(image_bytes: bytes) -> str:
     if image_bytes.startswith(_PNG_SIGNATURE):
         return "image/png"
     return "image/jpeg"
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if value is None:
+        return None
+    value = value.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            seconds = float(value)
+            return seconds if math.isfinite(seconds) else None
+        expiry = parsedate_to_datetime(value)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        return max(0.0, expiry.timestamp() - time.time())
+    except (ValueError, OverflowError, TypeError, OSError):
+        return None
+
+
+async def _wait_for_retry(delay: float, superseded: asyncio.Event | None) -> None:
+    if superseded is None:
+        await asyncio.sleep(delay)
+        return
+    try:
+        await asyncio.wait_for(superseded.wait(), timeout=delay)
+    except TimeoutError:
+        pass
 
 
 def _image_part(image_bytes: bytes, media_type: str) -> dict[str, Any]:
@@ -160,6 +198,19 @@ class MultimodalLLMClient:
         self._metrics = metrics
         self._transport = transport
         self._client: httpx.AsyncClient | None = None
+        self._rate_limited_until = 0.0
+        self._rate_limit_streak = 0
+
+    def _pause_for_rate_limit(self, response: httpx.Response) -> None:
+        self._rate_limit_streak += 1
+        delay = _retry_after_seconds(response.headers.get("Retry-After"))
+        if delay is None:
+            delay = min(60.0, self._config.rate_limit_backoff_base * 2 ** min(self._rate_limit_streak - 1, 8))
+            delay += random.uniform(0, min(2.0, delay * 0.1))
+        self._rate_limited_until = max(self._rate_limited_until, time.monotonic() + max(0.1, delay))
+        if self._metrics is not None:
+            self._metrics.inc("llm_rate_limited")
+        logger.warning("LLM returned HTTP 429; pausing sends for %.1fs", self._rate_limited_until - time.monotonic())
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -200,8 +251,7 @@ class MultimodalLLMClient:
         *,
         image_media_type: str | None = None,
         prior_views: tuple[ChatView, ...] = (),
-        send_semaphore: asyncio.Semaphore | None = None,
-        preacquired: bool = False,
+        superseded: asyncio.Event | None = None,
     ) -> LLMResponse:
         """Submit image bytes to the configured LLM endpoint with retries."""
         payload = build_chat_payload(
@@ -228,6 +278,11 @@ class MultimodalLLMClient:
         start_ts = time.perf_counter()
         first_upload_mono: float | None = None
         last_error: Exception | None = None
+        attempts = 0
+
+        def check_current() -> None:
+            if superseded is not None and superseded.is_set():
+                raise LLMRequestSuperseded(attempted=attempts > 0)
 
         def _on_upload_done(ts: float) -> None:
             nonlocal first_upload_mono
@@ -235,15 +290,12 @@ class MultimodalLLMClient:
                 first_upload_mono = ts
 
         for attempt in range(self._config.max_retries + 1):
-            holding_slot = False
-            try:
-                if send_semaphore is not None:
-                    if attempt == 0 and preacquired:
-                        holding_slot = True
-                    else:
-                        await send_semaphore.acquire()
-                        holding_slot = True
+            check_current()
+            while (cooldown := self._rate_limited_until - time.monotonic()) > 0:
+                await _wait_for_retry(cooldown, superseded)
+                check_current()
 
+            try:
                 req = client.build_request(
                     "POST",
                     self._config.endpoint,
@@ -253,10 +305,17 @@ class MultimodalLLMClient:
                 if isinstance(req.stream, httpx.AsyncByteStream):
                     req.stream = _UploadTimingStream(req.stream, _on_upload_done)
 
+                if self._metrics is not None:
+                    self._metrics.inc("llm_http_attempts")
+                    if attempts:
+                        self._metrics.inc("llm_retries")
+                attempts += 1
                 response = await client.send(req)
                 if first_upload_mono is None:
                     first_upload_mono = time.perf_counter()
 
+                if response.status_code == httpx.codes.TOO_MANY_REQUESTS:
+                    self._pause_for_rate_limit(response)
                 if response.status_code in _RETRYABLE_STATUS_CODES:
                     raise httpx.HTTPStatusError(
                         f"Retryable HTTP {response.status_code}",
@@ -270,6 +329,8 @@ class MultimodalLLMClient:
 
                 data = response.json()
                 text = extract_response_text(data)
+                if time.monotonic() >= self._rate_limited_until:
+                    self._rate_limit_streak = 0
                 completed_mono = time.perf_counter()
                 latency_ms = round((completed_mono - start_ts) * 1000.0, 2)
                 if self._metrics is not None:
@@ -288,13 +349,14 @@ class MultimodalLLMClient:
                 raise
             except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
                 last_error = exc
-                # Release send slot BEFORE sleeping in retry backoff.
-                if holding_slot and send_semaphore is not None:
-                    send_semaphore.release()
-                    holding_slot = False
-                if attempt < self._config.max_retries:
-                    if self._metrics is not None:
-                        self._metrics.inc("llm_retries")
+                check_current()
+                if attempt == self._config.max_retries:
+                    break
+                rate_limited = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code == httpx.codes.TOO_MANY_REQUESTS
+                )
+                if not rate_limited:
                     backoff = self._config.retry_backoff_base * (2**attempt)
                     logger.warning(
                         "LLM request attempt %d failed (%s); retrying in %.1fs",
@@ -302,24 +364,15 @@ class MultimodalLLMClient:
                         type(exc).__name__,
                         backoff,
                     )
-                    await asyncio.sleep(backoff)
-                else:
-                    break
-            except asyncio.CancelledError:
-                if attempt == 0 and preacquired and not holding_slot:
-                    pass
-                raise
+                    await _wait_for_retry(backoff, superseded)
             except Exception as exc:
                 last_error = exc
                 break
-            finally:
-                if holding_slot and send_semaphore is not None:
-                    send_semaphore.release()
-                    holding_slot = False
 
         if self._metrics is not None:
             self._metrics.inc("llm_requests_failed")
-        raise LLMClientError(
-            f"LLM request failed after {self._config.max_retries + 1} attempts: "
-            f"{type(last_error).__name__}"
+        detail = (
+            f"HTTP {last_error.response.status_code}" if isinstance(last_error, httpx.HTTPStatusError)
+            else type(last_error).__name__
         )
+        raise LLMClientError(f"LLM request failed after {attempts} attempts ({detail})")

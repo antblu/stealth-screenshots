@@ -172,8 +172,9 @@ class LLMConfig(BaseModel):
     timeout: float = Field(default=60.0, gt=0)
     max_retries: int = Field(default=3, ge=0, le=10)
     retry_backoff_base: float = Field(default=1.0, gt=0)
-    max_concurrent_requests: int = Field(default=2, ge=1, le=16)
-    submission_queue_size: int = Field(default=16, ge=1, le=1024)
+    max_concurrent_requests: int = Field(default=1, ge=1, le=16)
+    rate_limit_backoff_base: float = Field(default=10.0, gt=0, le=60)
+    followup_debounce: float = Field(default=0.75, ge=0, le=10)
 
     @field_validator("endpoint")
     @classmethod

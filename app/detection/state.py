@@ -124,10 +124,12 @@ class QuestionDetector:
         if classification.number is not None and active.number is not None:
             return classification.number == active.number
 
-        prompt = normalize_text(classification.prompt).rstrip("?.")
+        prompt = normalize_text(classification.prompt.split("?", 1)[0]).rstrip(".")
         if prompt and active.prompt:
             return prompt == active.prompt
 
+        if view.lines == active.last_lines:
+            return True
         overlap = view.lines & (active.first_lines | active.last_lines)
         if len(overlap) >= 2 or any(len(line) >= 16 for line in overlap):
             return True
@@ -260,8 +262,11 @@ class QuestionDetector:
                     used_ocr_fallback=used_ocr_fallback,
                 )
 
-        if self._config.deduplication and self._dedup.is_duplicate(
-            normalized, phash=phash
+        # A recognized transition back to an earlier question still changes the current answer.
+        if (
+            self._config.deduplication
+            and (view is None or followup)
+            and self._dedup.is_duplicate(normalized, phash=phash)
         ):
             self.state.duplicates_skipped += 1
             return DetectionResult(
@@ -283,7 +288,7 @@ class QuestionDetector:
         accepted_mono = time.perf_counter()
         if view is not None:
             classification = view.classification
-            prompt = normalize_text(classification.prompt).rstrip("?.")
+            prompt = normalize_text(classification.prompt.split("?", 1)[0]).rstrip(".")
             active = self._active_question
             if followup and active is not None:
                 active.number = active.number or classification.number
