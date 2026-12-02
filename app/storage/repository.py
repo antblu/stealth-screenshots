@@ -112,7 +112,12 @@ class InMemoryQuestionRepository:
         with self._lock:
             for qid in reversed(self._order):
                 record = self._records.get(qid)
-                if record is not None and record.status == "completed":
+                if (
+                    record is not None
+                    and record.status == "completed"
+                    and record.answer_text is not None
+                    and record.answer_text.strip() != ""
+                ):
                     return record
             return None
 

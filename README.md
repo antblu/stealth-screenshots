@@ -5,8 +5,8 @@ A lightweight, containerized Python 3.12+ application that consumes a continuous
 ## Architecture
 
 - **MJPEG Ingestion (`app/source/`)**: Persistent async `httpx` streaming client with multipart boundary detection, bounded frame buffering, and exponential-backoff reconnection. NanoKVM capture samples the latest frame and can establish stability when the device pauses on a static screen.
-- **Question Detection (`app/detection/`)**: Perceptual hashing, localized visual comparison, and frame stability checks gate local OCR. The default hybrid backend tries Tesseract first and falls back to RapidOCR when the first pass cannot identify a question or follow-up.
-- **Multimodal LLM Client (`app/llm/`)**: Chat Completions requests with bounded retries and a shared cooldown after HTTP 429. Scrolling or opening an answer menu can send a follow-up with up to three earlier screenshots and their available answers. The endpoint must accept multiple images per conversation.
+- **Question Detection (`app/detection/`)**: Perceptual hashing, localized visual comparison, and frame stability checks gate local OCR. The default hybrid backend tries Tesseract first and falls back to RapidOCR when the first pass cannot identify a question.
+- **Multimodal LLM Client (`app/llm/`)**: Chat Completions requests for newly detected questions, with a shared cooldown after HTTP 429.
 - **Output HTTP API (`app/api/`)**: FastAPI server on port `8000` with public `/health` and bearer-authenticated `/status`, `/latest`, `/latest/text`, `/history`, `/questions/{id}`, and `/metrics`.
 
 ## Configuration
@@ -19,9 +19,9 @@ A lightweight, containerized Python 3.12+ application that consumes a continuous
    - `SERVER_TOKEN`: a separate bearer token for this application's HTTP API
 2. Adjust `configuration.yaml` or `system_prompt.txt` as needed without modifying source code.
 
-`detection.ocr_backend` accepts `hybrid`, `rapidocr`, and `tesseract`. For local hybrid operation, install Tesseract and the English language data. Adjust `detection.ocr_threads` to control RapidOCR's CPU threads. The default stability check requires two visually similar samples before OCR. The default sends the accepted MJPEG image directly. If you set a crop, make sure it includes prompts, choices, and expanded menus at every scroll position.
+`detection.ocr_backend` accepts `hybrid`, `rapidocr`, and `tesseract`. For local hybrid operation, install Tesseract and the English language data. Adjust `detection.ocr_threads` to control RapidOCR's CPU threads. The default stability check requires two visually similar samples before OCR. The default sends the accepted MJPEG image directly. If you set a crop, make sure it includes the question prompt and any visible choices.
 
-The app starts one LLM submission at a time by default (`llm.max_concurrent_requests: 1`). While it is busy, the newest view replaces any pending view. Follow-ups wait for a short pause in changes (`llm.followup_debounce: 0.75` seconds). The app skips retries for superseded views. A 429 pauses submissions and retries in that container for the server's `Retry-After` period. Without that header, the cooldown starts at `llm.rate_limit_backoff_base: 10` seconds and grows on repeated rejections.
+The app starts one LLM submission at a time by default (`llm.max_concurrent_requests: 1`). While it is busy, the newest question replaces any pending question. Automatic retries default to zero and can be enabled with `llm.max_retries`. Question submissions require local OCR. A 429 pauses submissions and retries in that container for the server's `Retry-After` period. Without that header, the cooldown starts at `llm.rate_limit_backoff_base: 10` seconds and grows on repeated rejections.
 
 ### NanoKVM
 
@@ -73,9 +73,9 @@ curl -H "Authorization: Bearer ${SERVER_TOKEN}" http://127.0.0.1:8000/history
 curl -H "Authorization: Bearer ${SERVER_TOKEN}" http://127.0.0.1:8000/metrics
 ```
 
-`/latest` returns the newest detected view with HTTP 202 while its answer is pending. `/` and `/latest/text` return HTTP 204 while the newest view has no answer. Older answers are available through `/history` and `/questions/{id}`. Successive views of the same question share a `conversation_id`.
+`/latest`, `/`, and `/latest/text` return the most recent non-empty completed LLM output once available. While the first detected question is still pending, `/latest` returns HTTP 202 and `/` and `/latest/text` return HTTP 204. Older answers and failed attempts are available through `/history` and `/questions/{id}`. Each submitted question has its own `conversation_id`.
 
-Use `detection_reasons`, `ocr_fallbacks`, and `ocr_p95_ms` in `/metrics` to distinguish stability, OCR, deduplication, and follow-up decisions. Use `submissions_superseded`, `llm_http_attempts`, and `llm_rate_limited` to distinguish replacement of pending views from requests the LLM rejected. `frame_to_upload_p50_ms` and `frame_to_upload_p95_ms` measure from receipt of the accepted frame to the first completed client upload for requests that returned an answer. They can exclude the time between the first and second distinct frames and any upstream delay.
+Use `detection_reasons`, `ocr_fallbacks`, and `ocr_p95_ms` in `/metrics` to distinguish stability, OCR, and deduplication decisions. Use `submissions_superseded`, `llm_http_attempts`, and `llm_rate_limited` to distinguish replacement of pending questions from requests the LLM rejected. `frame_to_upload_p50_ms` and `frame_to_upload_p95_ms` measure from receipt of the accepted frame to the first completed client upload for requests that returned an answer. They can exclude the time between the first and second distinct frames and any upstream delay.
 
 ## Testing
 

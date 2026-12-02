@@ -74,8 +74,48 @@ def test_returning_to_an_earlier_question_updates_the_active_view() -> None:
     assert detector.evaluate_frame(first_frame).should_process
     assert detector.evaluate_frame(second_frame).should_process
     revisited = detector.evaluate_frame(first_frame)
-    assert revisited.should_process and not revisited.is_followup
+    assert revisited.should_process
     assert detector.evaluate_frame(first_frame).is_duplicate
+
+
+def test_unchanged_question_with_ocr_jitter_or_clock_is_deduplicated() -> None:
+    base_text = "What is the boiling point of water at standard pressure?\n1:58 AM\nTime remaining: 05:42"
+    jittered_text = "What is the boi1ing point of water at standard pressure\n1:59 AM\nTime remaining: 05:41"
+    reordered_text = "A) Saturn\nB) Jupiter\nWhich planet has the most moons?"
+    primary_text = "Which planet has the most moons?\nA) Saturn\nB) Jupiter"
+    engine = Mock()
+    engine.extract_text.side_effect = [
+        base_text,
+        jittered_text,
+        base_text,
+        primary_text,
+        reordered_text,
+    ]
+    detector = QuestionDetector(DetectionConfig(visual_change_detection=False), ocr_engine=engine)
+    frame = make_question_jpeg(["What is the boiling point of water?"])
+    frame2 = make_question_jpeg(["Which planet has the most moons?", "A) Saturn", "B) Jupiter"], bg_color=(220, 230, 240))
+
+    first = detector.evaluate_frame(frame)
+    assert first.should_process is True
+    assert "1:58" not in first.normalized_text
+    assert "05:42" not in first.normalized_text
+
+    second = detector.evaluate_frame(frame)
+    assert second.should_process is False
+    assert second.reason == "duplicate_question"
+    assert second.is_duplicate is True
+
+    third = detector.evaluate_frame(frame)
+    assert third.should_process is False
+    assert third.is_duplicate is True
+
+    fourth = detector.evaluate_frame(frame2)
+    assert fourth.should_process is True
+
+    fifth = detector.evaluate_frame(frame2)
+    assert fifth.should_process is False
+    assert fifth.reason == "duplicate_question"
+    assert fifth.is_duplicate is True
 
 
 def test_small_digit_change_reaches_ocr_even_when_global_view_is_similar() -> None:
@@ -100,7 +140,7 @@ def test_small_digit_change_reaches_ocr_even_when_global_view_is_similar() -> No
     assert detector.evaluate_frame(first).should_process
     assert detector.evaluate_frame(second).reason == "awaiting_stability"
     result = detector.evaluate_frame(second)
-    assert result.should_process and not result.is_followup
+    assert result.should_process
 
 
 def test_detector_stability_and_deduplication() -> None:

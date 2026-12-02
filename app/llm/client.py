@@ -133,9 +133,10 @@ def build_chat_payload(
     media_type = image_media_type or _infer_media_type(jpeg_bytes)
     if prior_views:
         system_prompt += (
-            "\n\nThe screenshots in this conversation are successive views of the same "
-            "question. Use earlier views for context and the newest view for newly visible "
-            "text or choices. Update the answer using the required output format."
+            "\n\nThe screenshots in this conversation show successive views of the same "
+            "question. Use earlier views for context and the newest view for any newly visible "
+            "text or choices. Only revise the earlier answer if newly visible information "
+            "requires it; otherwise keep the same answer using the required output format."
         )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     image_parts = []
@@ -170,12 +171,16 @@ def extract_response_text(data: dict[str, Any]) -> str:
         raise LLMClientError(f"Malformed LLM response structure: {exc}") from exc
 
     if isinstance(content, str):
-        return content.strip()
+        stripped = content.strip()
+        if stripped:
+            return stripped
     if isinstance(content, list):
         parts = [
             str(part.get("text", ""))
             for part in content
-            if isinstance(part, dict) and part.get("type") == "text"
+            if isinstance(part, dict)
+            and part.get("type") in ("text", "output_text", None)
+            and isinstance(part.get("text"), str)
         ]
         joined = "".join(parts).strip()
         if joined:

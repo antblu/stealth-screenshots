@@ -55,7 +55,6 @@ def build_container(
         metrics=metrics,
         model_name=config.llm.model,
         max_concurrent_requests=config.llm.max_concurrent_requests,
-        followup_debounce=config.llm.followup_debounce,
     )
     return AppContainer(
         config=config,

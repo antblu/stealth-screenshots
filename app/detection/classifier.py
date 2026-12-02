@@ -15,7 +15,7 @@ _PROMPT_RE = re.compile(
     re.IGNORECASE,
 )
 _MCQ_OPTION_RE = re.compile(
-    r"(?:^|\s)(?:\(?[A-E]\)|[A-E]\.|[1-4]\))\s+\S+",
+    r"(?:^|\s)(?:[✓✔☑●○◯◉•*]\s*)?(?:\(?[A-E]\)|[A-E]\.|[1-4]\))\s+\S+",
     re.MULTILINE,
 )
 _QUESTION_LABEL_RE = re.compile(
@@ -25,12 +25,19 @@ _QUESTION_LABEL_RE = re.compile(
 _BLANK_RE = re.compile(r"_{2,}")
 _EQUATION_PROMPT_RE = re.compile(r"(?:=\s*\?|\bsolve\s+for\s+[a-zA-Z]\b)", re.IGNORECASE)
 _UI_LINE_RE = re.compile(
-    r"(?:(?:time remaining|time left|remaining time|timer)[: ]+)?\d{1,2}:\d{2}(?::\d{2})?"
-    r"|(?:next|previous|back|submit|flag question|save and next|"
+    r"(?:(?:time remaining|time left|remaining time|timer)[: ]+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?"
+    r"|(?:loading(?: (?:the )?(?:next )?question(?:s| \d+)?)?|please wait|next|previous|back|submit|flag question|save and next|"
     r"select an? (?:answer|option)|choose an? (?:answer|option))[ .:>]*",
     re.IGNORECASE,
 )
-_INLINE_TIMER_RE = re.compile(r"(?<=\?)\s+\d{1,2}:\d{2}(?::\d{2})?$")
+_INLINE_TIMER_RE = re.compile(
+    r"(?:"
+    r"\b(?:time(?:\s+remaining|\s+left)?|remaining\s+time|timer)\s*[:\-]?\s*\d{1,2}:\d{2}(?::\d{2})?\b"
+    r"|\b\d{1,2}:\d{2}:\d{2}(?:\s*[ap]m)?\b"
+    r"|\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?$"
+    r")",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,10 +52,12 @@ class QuestionClassification:
 
 def content_lines(text: str) -> list[str]:
     """Drop stand-alone navigation controls and countdowns from OCR text."""
-    return [
-        _INLINE_TIMER_RE.sub("", line) for raw in text.splitlines()
-        if (line := raw.strip()) and not _UI_LINE_RE.fullmatch(line)
-    ]
+    lines: list[str] = []
+    for raw in text.splitlines():
+        line = _INLINE_TIMER_RE.sub("", raw.strip()).strip()
+        if line and not _UI_LINE_RE.fullmatch(line):
+            lines.append(line)
+    return lines
 
 
 def classify_question(
@@ -74,13 +83,15 @@ def classify_question(
         if label := _QUESTION_LABEL_RE.match(line):
             number = number or str(int(label[1]))
             line = line[label.end():]
-        if not _MCQ_OPTION_RE.match(line) and line:
-            body.append(line)
+        if line and not _UI_LINE_RE.fullmatch(line) and not _MCQ_OPTION_RE.match(line):
+            choice = _MCQ_OPTION_RE.search(line)
+            body.append(line[:choice.start()].rstrip() if choice else line)
 
     prompt = next((line for line in body if "?" in line or _PROMPT_RE.match(line)), "")
-    if prompt or "?" in cleaned:
+    stem = "\n".join(body)
+    if prompt:
         reasons.append("readable_prompt")
-    if "?" in cleaned:
+    if "?" in stem:
         score += 0.45
         reasons.append("question_mark")
 
@@ -98,20 +109,20 @@ def classify_question(
         score += 0.45
         reasons.append("question_label")
 
-    if _BLANK_RE.search(cleaned):
+    if _BLANK_RE.search(stem):
         score += 0.45
         reasons.append("fill_in_blank")
 
-    if _EQUATION_PROMPT_RE.search(cleaned):
+    if _EQUATION_PROMPT_RE.search(stem):
         score += 0.45
         reasons.append("equation_prompt")
 
     confidence = min(1.0, round(score, 3))
     return QuestionClassification(
-        is_question=confidence >= min_confidence,
+        is_question=bool(stem) and confidence >= min_confidence,
         confidence=confidence,
         reasons=reasons,
         number=number,
-        prompt=prompt,
+        prompt=prompt or next((line for line in body if len(line) >= min_length), ""),
         choice_count=choice_count,
     )

@@ -9,26 +9,16 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from app.detection.state import QuestionDetector
-from app.llm.client import ChatView, LLMClientError, LLMRequestSuperseded, MultimodalLLMClient
+from app.llm.client import LLMClientError, LLMRequestSuperseded, MultimodalLLMClient
 from app.metrics import MetricsRegistry
 from app.source.buffer import BoundedFrameBuffer
 from app.storage.repository import InMemoryQuestionRepository
 
 logger = logging.getLogger(__name__)
 
-_MAX_PRIOR_VIEWS = 3
-
-
-@dataclass(frozen=True, slots=True)
-class CapturedView:
-    record_id: str
-    payload_bytes: bytes
-    media_type: str
-
-
 @dataclass(frozen=True, slots=True)
 class SubmissionItem:
-    """One captured view and its conversation context."""
+    """One newly detected question awaiting submission."""
 
     record_id: str
     payload_bytes: bytes
@@ -36,8 +26,6 @@ class SubmissionItem:
     arrived_mono: float
     accepted_mono: float
     enqueued_mono: float
-    prior_views: tuple[CapturedView, ...]
-    send_after: float
     superseded: asyncio.Event
 
 
@@ -54,7 +42,6 @@ class ProcessingWorker:
         metrics: MetricsRegistry,
         model_name: str,
         max_concurrent_requests: int = 1,
-        followup_debounce: float = 0.75,
     ) -> None:
         self._buffer = buffer
         self._detector = detector
@@ -63,12 +50,10 @@ class ProcessingWorker:
         self._metrics = metrics
         self._model_name = model_name
         self._max_concurrent_requests = max(1, max_concurrent_requests)
-        self._followup_debounce = followup_debounce
         self._submission_queue: asyncio.Queue[SubmissionItem] = asyncio.Queue(maxsize=1)
         self._latest_submission: SubmissionItem | None = None
         self._active_submissions = 0
         self._stop_event = asyncio.Event()
-        self._conversation_views: list[CapturedView] = []
         self.processing_active: bool = False
 
         self._metrics.set_value(
@@ -133,30 +118,18 @@ class ProcessingWorker:
     async def _submit_item(self, item: SubmissionItem) -> None:
         started = False
         try:
-            delay = item.send_after - time.perf_counter()
-            if delay > 0:
-                try:
-                    await asyncio.wait_for(item.superseded.wait(), timeout=delay)
-                except TimeoutError:
-                    pass
             if item.superseded.is_set():
                 self._mark_superseded(item, attempted=False)
                 return
             self._metrics.record_latency(
                 "queue_wait_ms", (time.perf_counter() - item.enqueued_mono) * 1000.0
             )
-            prior_views = []
-            for view in item.prior_views:
-                record = self._repository.get_by_id(view.record_id)
-                answer = record.answer_text if record is not None else None
-                prior_views.append(ChatView(view.payload_bytes, view.media_type, answer))
             started = True
             self._active_submissions += 1
             self._metrics.set_value("in_flight_llm_requests", self._active_submissions)
             llm_response = await self._llm_client.answer_question(
                 item.payload_bytes,
                 image_media_type=item.media_type,
-                prior_views=tuple(prior_views),
                 superseded=item.superseded,
             )
             if llm_response.first_upload_completed_mono is not None:
@@ -228,8 +201,7 @@ class ProcessingWorker:
         )
 
         logger.info(
-            "%s (frame %d, confidence=%.2f)",
-            "Question follow-up detected" if result.is_followup else "New question detected",
+            "New question detected (frame %d, confidence=%.2f)",
             frame_id,
             result.confidence,
         )
@@ -237,28 +209,17 @@ class ProcessingWorker:
         self._metrics.inc("questions_detected")
         self._metrics.set_value("last_question_at", datetime.now(timezone.utc))
 
-        if not result.is_followup:
-            self._conversation_views.clear()
-
-        prior_views = tuple(self._conversation_views)
         record = self._repository.create_pending(
             frame_id=frame_id,
             ocr_text=result.raw_text,
             confidence=result.confidence,
             model=self._model_name,
-            conversation_id=prior_views[0].record_id if prior_views else None,
         )
 
         payload_bytes = (
             result.cropped_jpeg_bytes
             if result.cropped_jpeg_bytes is not None
             else jpeg_bytes
-        )
-        # Keep the first view (usually the stem) and the most recent views.
-        if len(self._conversation_views) == _MAX_PRIOR_VIEWS:
-            del self._conversation_views[1]
-        self._conversation_views.append(
-            CapturedView(record.id, payload_bytes, result.upload_media_type)
         )
         enqueued_mono = time.perf_counter()
         item = SubmissionItem(
@@ -268,8 +229,6 @@ class ProcessingWorker:
             arrived_mono=frame_arrived,
             accepted_mono=accepted_mono,
             enqueued_mono=enqueued_mono,
-            prior_views=prior_views,
-            send_after=enqueued_mono + (self._followup_debounce if result.is_followup else 0),
             superseded=asyncio.Event(),
         )
         if self._latest_submission is not None:

@@ -89,33 +89,50 @@ async def test_api_rejects_when_server_token_unconfigured() -> None:
         assert resp.status_code == 503
 
 
-async def test_live_answers_never_fall_back_to_an_older_question() -> None:
+async def test_latest_endpoints_serve_most_recent_nonempty_completed_output() -> None:
     cfg = make_test_config()
     app = create_app(cfg, start_background=False)
     repo = app.state.container.repository
-    first = repo.create_pending(frame_id=1, ocr_text="Question 6?", confidence=0.9, model=cfg.llm.model)
-    current = repo.create_pending(frame_id=2, ocr_text="Question 7?", confidence=0.9, model=cfg.llm.model)
-    # The old generation finishes after the detector has advanced.
-    repo.mark_completed(first.id, answer_text="old answer", latency_ms=1000)
     headers = {"Authorization": f"Bearer {cfg.server.bearer_token.get_secret_value()}"}
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+        assert (await client.get("/", headers=headers)).status_code == 404
+        assert (await client.get("/latest", headers=headers)).status_code == 404
+
+        first = repo.create_pending(frame_id=1, ocr_text="Question 6?", confidence=0.9, model=cfg.llm.model)
         pending = await client.get("/latest", headers=headers)
         assert pending.status_code == 202
-        assert pending.json()["id"] == current.id
-        assert pending.json()["status"] == "pending"
-        assert pending.json()["answer_text"] is None
+        assert pending.json()["id"] == first.id
         for path in ("/", "/latest/text"):
             text = await client.get(path, headers=headers)
             assert text.status_code == 204 and text.content == b""
             assert text.headers["Cache-Control"] == "no-store"
 
+        repo.mark_completed(first.id, answer_text="6. Carbon dioxide", latency_ms=1000)
+        current = repo.create_pending(frame_id=2, ocr_text="Question 7?", confidence=0.9, model=cfg.llm.model)
+
+        # Pending or failed newer records must not hide the latest non-empty completed output.
+        for path in ("/", "/latest/text"):
+            text = await client.get(path, headers=headers)
+            assert text.status_code == 200
+            assert text.text == "6. Carbon dioxide"
+            assert text.headers["Cache-Control"] == "no-store"
+        latest = await client.get("/latest", headers=headers)
+        assert latest.status_code == 200
+        assert latest.json()["id"] == first.id
+        assert latest.json()["answer_text"] == "6. Carbon dioxide"
+
         repo.mark_failed(current.id, error="HTTP 429")
-        failed = await client.get("/latest", headers=headers)
-        assert failed.json()["status"] == "failed"
-        assert (await client.get("/latest/text", headers=headers)).status_code == 204
-        old = await client.get(f"/questions/{first.id}", headers=headers)
-        assert old.json()["answer_text"] == "old answer"
+        empty = repo.create_pending(frame_id=3, ocr_text="Question 7?", confidence=0.9, model=cfg.llm.model)
+        repo.mark_completed(empty.id, answer_text="   \n", latency_ms=200)
+        assert (await client.get("/", headers=headers)).text == "6. Carbon dioxide"
+        assert (await client.get("/latest", headers=headers)).json()["id"] == first.id
+
+        newest = repo.create_pending(frame_id=4, ocr_text="Question 7?", confidence=0.9, model=cfg.llm.model)
+        repo.mark_completed(newest.id, answer_text="7. Oxygen", latency_ms=500)
+        assert (await client.get("/", headers=headers)).text == "7. Oxygen"
+        assert (await client.get("/latest/text", headers=headers)).text == "7. Oxygen"
+        assert (await client.get("/latest", headers=headers)).json()["id"] == newest.id
 
 
 @pytest.mark.asyncio

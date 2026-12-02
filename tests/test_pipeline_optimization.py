@@ -248,17 +248,21 @@ async def test_same_question_screen_changes_do_not_add_llm_requests() -> None:
 
 
 @pytest.mark.asyncio
-async def test_scrolled_and_dropdown_views_continue_the_current_question_chat() -> None:
+async def test_only_new_questions_send_requests_across_idle_selection_and_loading_frames() -> None:
     stem = "Question 6: Which gas is released in photosynthesis?"
     texts = [
         stem,
         stem + "\nA) Carbon dioxide\nB) Oxygen",
+        stem + "\n✓ B) Oxygen",
         "B) Oxygen\nC) Nitrogen\nD) Hydrogen",
+        "",
+        "Question 7: Loading...\nPlease wait",
+        stem,
         stem.replace("Question 6", "Question 7"),
     ]
     frames = [
         make_question_jpeg(text.splitlines(), bg_color=(shade, shade, shade))
-        for text, shade in zip(texts, (255, 225, 195, 165))
+        for text, shade in zip(texts, (255, 235, 215, 195, 175, 155, 135, 115))
     ]
     mapping = {}
     for jpeg, text in zip(frames, texts):
@@ -284,17 +288,15 @@ async def test_scrolled_and_dropdown_views_continue_the_current_question_chat() 
             await worker.process_one(frame_id, jpeg)
             await worker.process_one(frame_id, jpeg)
 
-    assert len(requests) == 4
-    assert [message["role"] for message in requests[2]] == ["system", "user", "assistant", "user", "assistant", "user"]
-    assert requests[2][2]["content"] == "Answer 1"
-    assert [message["role"] for message in requests[3]] == ["system", "user"]
-    for message, expected in zip(requests[2][1::2], frames):
-        image_url = message["content"][0]["image_url"]["url"]
+    assert len(requests) == 2
+    for messages, expected in zip(requests, (frames[0], frames[-1])):
+        assert [message["role"] for message in messages] == ["system", "user"]
+        image_url = messages[1]["content"][0]["image_url"]["url"]
         assert base64.b64decode(image_url.split(",", 1)[1]) == expected
     assert [record.conversation_id for record in reversed(repo.list_history())] == [
-        "q-000001", "q-000001", "q-000001", "q-000004",
+        "q-000001", "q-000002",
     ]
-    assert metrics.snapshot()["detection_reasons"]["question_followup"] == 2
+    assert metrics.snapshot()["detection_reasons"]["not_a_question"] == 3
 
 
 def test_pending_first_answer_does_not_prevent_followup_from_including_both_images() -> None:
@@ -309,8 +311,7 @@ def test_pending_first_answer_does_not_prevent_followup_from_including_both_imag
     ]
 
 
-@pytest.mark.parametrize("advance", [False, True])
-async def test_ten_dropdowns_keep_only_the_newest_pending_view(advance: bool) -> None:
+async def test_dropdowns_do_not_queue_while_first_request_is_pending() -> None:
     cfg = make_test_config(stability_frames=1)
     cfg.detection.visual_change_detection = False
     ocr = FakeOcrEngine()
@@ -334,7 +335,7 @@ async def test_ten_dropdowns_keep_only_the_newest_pending_view(advance: bool) ->
         worker = ProcessingWorker(
             buffer=BoundedFrameBuffer(), repository=repo, metrics=metrics,
             detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
-            llm_client=client, model_name=cfg.llm.model, followup_debounce=0.05,
+            llm_client=client, model_name=cfg.llm.model,
         )
         task = asyncio.create_task(worker.run())
         await asyncio.sleep(0)
@@ -349,14 +350,14 @@ async def test_ten_dropdowns_keep_only_the_newest_pending_view(advance: bool) ->
                 ocr.default_text = f"{stem}\nDropdown {index}\nA) Mass\nB) Length"
                 newest = make_question_jpeg(ocr.default_text.splitlines())
                 await worker.process_one(index + 1, newest)
-            if advance:
-                ocr.default_text = "Question 7: What is the boiling point of water?"
-                newest = make_question_jpeg([ocr.default_text])
-                await worker.process_one(12, newest)
-
             assert len(seen) == 1
+            assert worker.submission_queue_size == 0
+            assert metrics.submissions_superseded == 0
+
+            ocr.default_text = "Question 7: What is the boiling point of water?"
+            newest = make_question_jpeg([ocr.default_text])
+            await worker.process_one(12, newest)
             assert worker.submission_queue_size == 1
-            assert metrics.submissions_superseded == (10 if advance else 9)
             release_first.set()
             await asyncio.wait_for(second_started.wait(), timeout=1)
         finally:
@@ -369,10 +370,10 @@ async def test_ten_dropdowns_keep_only_the_newest_pending_view(advance: bool) ->
     assert latest is not None and latest.status == "completed"
     assert len(seen) == 2
     roles = [message["role"] for message in seen[1]]
-    assert roles == (["system", "user"] if advance else ["system", "user", "assistant", "user"])
+    assert roles == ["system", "user"]
     latest_url = seen[1][-1]["content"][-1]["image_url"]["url"]
     assert base64.b64decode(latest_url.split(",", 1)[1]) == newest
-    assert latest.conversation_id == ("q-000012" if advance else "q-000001")
+    assert latest.conversation_id == "q-000002"
 
 
 @pytest.mark.asyncio
@@ -422,9 +423,8 @@ async def test_queue_saturation_and_shutdown_leave_no_stranded_pending_records()
         app = create_app(cfg, start_background=False)
         ctx = app.state.container
         # Replace detector OCR with deterministic stub
-        ctx.detector = QuestionDetector(
-            cfg.detection, ocr_engine=FakeOcrEngine(default_text="What is 2 + 2?")
-        )
+        ocr = FakeOcrEngine()
+        ctx.detector = QuestionDetector(cfg.detection, ocr_engine=ocr)
         ctx.worker._detector = ctx.detector
 
         worker_task = asyncio.create_task(ctx.worker.run())
@@ -432,7 +432,7 @@ async def test_queue_saturation_and_shutdown_leave_no_stranded_pending_records()
 
         # Send 4 distinct frames rapidly while server delays 1.0s
         for i in range(4):
-            jpg = make_question_jpeg([f"Question {i}: What is {i}?"])
+            ocr.default_text = f"Question {i}: What is the value of {i}?"
             # Vary color so pHash changes
             jpg = make_question_jpeg(
                 [f"Question {i}: What is {i}?"],

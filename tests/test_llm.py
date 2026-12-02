@@ -46,8 +46,16 @@ def test_build_chat_payload_exact_structure() -> None:
 
 def test_extract_response_text() -> None:
     assert extract_response_text({"choices": [{"message": {"content": " 42 \n"}}]}) == "42"
+    assert (
+        extract_response_text(
+            {"choices": [{"message": {"content": [{"type": "output_text", "text": "Part 1\n"}, {"type": "text", "text": "Part 2"}]}}]}
+        )
+        == "Part 1\nPart 2"
+    )
     with pytest.raises(LLMClientError):
         extract_response_text({"choices": []})
+    with pytest.raises(LLMClientError):
+        extract_response_text({"choices": [{"message": {"content": "   \n"}}]})
 
 
 @pytest.mark.asyncio

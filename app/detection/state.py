@@ -39,24 +39,13 @@ class DetectionResult:
     used_wider_fallback: bool = False
     ocr_ms: float | None = None
     used_ocr_fallback: bool = False
-    is_followup: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class QuestionView:
     raw_text: str
     normalized: str
-    lines: frozenset[str]
     classification: QuestionClassification
-
-
-@dataclass(slots=True)
-class ActiveQuestion:
-    number: str | None
-    prompt: str
-    first_lines: frozenset[str]
-    last_lines: frozenset[str]
-    last_seen: float
 
 
 @dataclass
@@ -98,8 +87,7 @@ class QuestionDetector:
         )
         self.state = DetectionState()
         self._last_visual_frame: tuple[bytes, int] | None = None
-        self._active_question: ActiveQuestion | None = None
-        self._active_scene = False
+        self._active_question: QuestionClassification | None = None
 
     def _recognize(self, engine: OcrEngine, image: np.ndarray) -> QuestionView:
         text = engine.extract_text(image)
@@ -107,7 +95,6 @@ class QuestionDetector:
         return QuestionView(
             raw_text=text,
             normalized=normalize_text("\n".join(lines)),
-            lines=frozenset(filter(None, map(normalize_text, lines))),
             classification=classify_question(
                 text,
                 min_confidence=self._config.min_question_confidence,
@@ -115,31 +102,18 @@ class QuestionDetector:
             ),
         )
 
-    def _is_followup(self, view: QuestionView, now: float) -> bool:
+    def _is_same_question(self, candidate: QuestionClassification) -> bool:
         active = self._active_question
-        if active is None or not view.normalized:
+        if active is None:
             return False
-
-        classification = view.classification
-        if classification.number is not None and active.number is not None:
-            return classification.number == active.number
-
-        prompt = normalize_text(classification.prompt.split("?", 1)[0]).rstrip(".")
-        if prompt and active.prompt:
-            return prompt == active.prompt
-
-        if view.lines == active.last_lines:
-            return True
-        overlap = view.lines & (active.first_lines | active.last_lines)
-        if len(overlap) >= 2 or any(len(line) >= 16 for line in overlap):
-            return True
-
-        # After a scroll, a choice list can remain visible while the stem is off-screen.
-        return not prompt and classification.choice_count >= 2 and now - active.last_seen <= 8
-
-    def _touch_active_scene(self) -> None:
-        if self._active_scene and self._active_question is not None:
-            self._active_question.last_seen = time.perf_counter()
+        if candidate.number is not None and active.number is not None:
+            return candidate.number == active.number
+        prompt = normalize_text(candidate.prompt.split("?", 1)[0]).rstrip(".")
+        active_prompt = normalize_text(active.prompt.split("?", 1)[0]).rstrip(".")
+        return self._dedup.is_pair_duplicate(
+            prompt, active_prompt,
+            similarity_threshold=None if self._config.deduplication else 100.0,
+        )
 
     def evaluate_frame(self, jpeg_bytes: bytes) -> DetectionResult:
         """Analyze a JPEG frame and decide whether it contains a new question."""
@@ -151,7 +125,6 @@ class QuestionDetector:
         ):
             self.state.frames_analyzed += 1
             self.state.stable_count += 1
-            self._touch_active_scene()
             return DetectionResult(
                 should_process=False,
                 reason="scene_already_triggered",
@@ -200,7 +173,6 @@ class QuestionDetector:
             if similar:
                 self.state.stable_count += 1
                 if self.state.scene_triggered:
-                    self._touch_active_scene()
                     return DetectionResult(
                         should_process=False,
                         reason="scene_already_triggered",
@@ -211,7 +183,6 @@ class QuestionDetector:
                 self.state.last_gray = gray
                 self.state.stable_count = 1
                 self.state.scene_triggered = False
-                self._active_scene = False
 
             if (
                 self._config.stability_check
@@ -226,80 +197,38 @@ class QuestionDetector:
         # Mark scene as evaluated so we don't re-run OCR repeatedly on an idle slide.
         self.state.scene_triggered = True
 
-        raw_text = ""
-        normalized = ""
-        confidence = 1.0
-        ocr_ms = None
+        if not self._config.ocr_enabled:
+            return DetectionResult(should_process=False, reason="ocr_disabled", phash=phash)
+
+        ocr_started = time.perf_counter()
+        view = self._recognize(self._ocr, image)
         used_ocr_fallback = False
-        followup = False
-        view = None
+        if not view.classification.is_question and self._fallback_ocr is not None:
+            used_ocr_fallback = True
+            alternative = self._recognize(self._fallback_ocr, image)
+            if alternative.classification.is_question:
+                view = alternative
 
-        if self._config.ocr_enabled:
-            ocr_started = time.perf_counter()
-            view = self._recognize(self._ocr, image)
-            followup = self._is_followup(view, ocr_started)
-            if not (view.classification.is_question or followup) and self._fallback_ocr is not None:
-                used_ocr_fallback = True
-                alternative = self._recognize(self._fallback_ocr, image)
-                alternative_followup = self._is_followup(alternative, ocr_started)
-                if alternative_followup or alternative.classification.confidence > view.classification.confidence:
-                    view, followup = alternative, alternative_followup
-
-            ocr_ms = (time.perf_counter() - ocr_started) * 1000.0
-            raw_text, normalized = view.raw_text, view.normalized
-            confidence = view.classification.confidence
-            self._active_scene = followup
-            self._touch_active_scene()
-            if not (view.classification.is_question or followup):
-                return DetectionResult(
-                    should_process=False,
-                    reason="not_a_question",
-                    raw_text=raw_text,
-                    normalized_text=normalized,
-                    confidence=confidence,
-                    phash=phash,
-                    ocr_ms=ocr_ms,
-                    used_ocr_fallback=used_ocr_fallback,
-                )
-
-        # A recognized transition back to an earlier question still changes the current answer.
-        if (
-            self._config.deduplication
-            and (view is None or followup)
-            and self._dedup.is_duplicate(normalized, phash=phash)
-        ):
-            self.state.duplicates_skipped += 1
+        ocr_ms = (time.perf_counter() - ocr_started) * 1000.0
+        same_question = self._is_same_question(view.classification)
+        if same_question or not view.classification.is_question:
+            if same_question:
+                self.state.duplicates_skipped += 1
             return DetectionResult(
                 should_process=False,
-                reason="duplicate_question",
-                raw_text=raw_text,
-                normalized_text=normalized,
-                confidence=confidence,
+                reason="duplicate_question" if same_question else "not_a_question",
+                raw_text=view.raw_text,
+                normalized_text=view.normalized,
+                confidence=view.classification.confidence,
                 phash=phash,
-                is_duplicate=True,
+                is_duplicate=same_question,
                 ocr_ms=ocr_ms,
                 used_ocr_fallback=used_ocr_fallback,
             )
 
-        if self._config.deduplication:
-            self._dedup.record(normalized, phash=phash)
-
+        self._active_question = view.classification
         self.state.questions_detected += 1
         accepted_mono = time.perf_counter()
-        if view is not None:
-            classification = view.classification
-            prompt = normalize_text(classification.prompt.split("?", 1)[0]).rstrip(".")
-            active = self._active_question
-            if followup and active is not None:
-                active.number = active.number or classification.number
-                active.prompt = active.prompt or prompt
-                active.last_lines = view.lines
-                active.last_seen = accepted_mono
-            else:
-                self._active_question = ActiveQuestion(
-                    classification.number, prompt, view.lines, view.lines, accepted_mono
-                )
-            self._active_scene = True
         upload_bytes, upload_media_type, used_fallback = prepare_upload_image(
             full_image,
             detection_crop=self._config.crop,
@@ -309,10 +238,10 @@ class QuestionDetector:
         prepared_mono = time.perf_counter()
         return DetectionResult(
             should_process=True,
-            reason="question_followup" if followup else "new_question_detected",
-            raw_text=raw_text,
-            normalized_text=normalized,
-            confidence=confidence,
+            reason="new_question_detected",
+            raw_text=view.raw_text,
+            normalized_text=view.normalized,
+            confidence=view.classification.confidence,
             phash=phash,
             cropped_jpeg_bytes=upload_bytes,
             upload_media_type=upload_media_type,
@@ -321,5 +250,4 @@ class QuestionDetector:
             used_wider_fallback=used_fallback,
             ocr_ms=ocr_ms,
             used_ocr_fallback=used_ocr_fallback,
-            is_followup=followup,
         )

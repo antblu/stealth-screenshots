@@ -12,7 +12,10 @@ from app.detection.visual import hamming_distance
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _NOISE_RE = re.compile(r"[^\w\s?.,:;()+\-*/=<>^%$±×÷≠≤≥−√]")
-_SIGNIFICANT_RE = re.compile(r"\d+|\b(?:not|except|least|most|false|true)\b|[+*×÷−±=<>≠≤≥]")
+_SIGNIFICANT_RE = re.compile(
+    r"(?<![a-z])\d+|\d+(?![a-z])|(?<=[a-z])[2-9]\d*(?=[a-z])"
+    r"|\b(?:not|except|least|most|false|true)\b|[+*×÷−±=<>≠≤≥]"
+)
 
 
 def normalize_text(text: str) -> str:
@@ -48,24 +51,75 @@ class DuplicateDetector:
         self._similarity_threshold = similarity_threshold
         self._phash_threshold = phash_threshold
 
-    def is_duplicate(self, normalized_text: str, phash: int | None = None) -> bool:
-        """Check whether the candidate matches a recently processed question."""
+    def is_pair_duplicate(
+        self,
+        normalized_text: str,
+        prev_text: str | None,
+        *,
+        phash: int | None = None,
+        prev_phash: int | None = None,
+        similarity_threshold: float | None = None,
+    ) -> bool:
+        """Check whether candidate matches a single previous question view."""
+        threshold = self._similarity_threshold if similarity_threshold is None else similarity_threshold
         if normalized_text:
-            significant = _SIGNIFICANT_RE.findall(normalized_text)
-            for prev in self._texts:
-                if prev == normalized_text:
-                    return True
+            if not prev_text:
+                return False
+            if prev_text == normalized_text:
+                return True
+            if threshold < 100:
+                significant = _SIGNIFICANT_RE.findall(normalized_text)
+                prev_significant = _SIGNIFICANT_RE.findall(prev_text)
                 if (
-                    self._similarity_threshold < 100
-                    and significant == _SIGNIFICANT_RE.findall(prev)
-                    and fuzz.ratio(normalized_text, prev, score_cutoff=self._similarity_threshold)
-                    >= self._similarity_threshold
+                    significant == prev_significant
+                    and fuzz.ratio(
+                        normalized_text,
+                        prev_text,
+                        score_cutoff=threshold,
+                    )
+                    >= threshold
                 ):
                     return True
-        elif phash is not None:
-            for prev_hash in self._phashes:
-                if hamming_distance(phash, prev_hash) <= self._phash_threshold:
+                if (
+                    phash is not None
+                    and prev_phash is not None
+                    and hamming_distance(phash, prev_phash) <= self._phash_threshold
+                    and sorted(significant) == sorted(prev_significant)
+                    and fuzz.token_sort_ratio(
+                        normalized_text,
+                        prev_text,
+                        score_cutoff=threshold,
+                    )
+                    >= threshold
+                ):
                     return True
+            return False
+        if phash is not None and prev_phash is not None:
+            return hamming_distance(phash, prev_phash) <= self._phash_threshold
+        return False
+
+    def is_duplicate(
+        self,
+        normalized_text: str,
+        phash: int | None = None,
+        *,
+        similarity_threshold: float | None = None,
+    ) -> bool:
+        """Check whether the candidate matches a recently processed question."""
+        if normalized_text:
+            return any(
+                self.is_pair_duplicate(
+                    normalized_text,
+                    prev,
+                    similarity_threshold=similarity_threshold,
+                )
+                for prev in self._texts
+            )
+        if phash is not None:
+            return any(
+                hamming_distance(phash, prev_hash) <= self._phash_threshold
+                for prev_hash in self._phashes
+            )
         return False
 
     def record(self, normalized_text: str, phash: int | None = None) -> None:

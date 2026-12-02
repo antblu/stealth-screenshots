@@ -76,8 +76,11 @@ async def get_status(request: Request) -> StatusResponse:
     tags=["questions"],
 )
 async def get_latest(request: Request, response: Response) -> QuestionResponse:
-    """Return the newest detected question, including its pending or failed status."""
-    record = request.app.state.container.repository.get_latest()
+    """Return the most recent non-empty completed question, or latest pending/failed status."""
+    repo = request.app.state.container.repository
+    record = repo.get_latest_completed()
+    if record is None:
+        record = repo.get_latest()
     if record is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -100,20 +103,21 @@ async def get_latest(request: Request, response: Response) -> QuestionResponse:
     "/latest/text",
     dependencies=[Depends(require_bearer_token)],
     tags=["questions"],
-    responses={200: {"content": {"text/plain": {}}}},
+    responses={200: {"content": {"text/plain": {}}}, 204: {"description": "Current answer unavailable"}},
 )
 async def get_latest_text(request: Request) -> Response:
-    """Return the current question's answer text once it is available."""
-    record = request.app.state.container.repository.get_latest()
-    if record is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="No question detected yet",
-            headers=_LIVE_HEADERS,
-        )
-    if record.status != "completed" or record.answer_text is None:
+    """Return the most recent non-empty completed LLM output as text/plain."""
+    repo = request.app.state.container.repository
+    record = repo.get_latest_completed()
+    if record is not None and record.answer_text is not None:
+        return Response(content=record.answer_text, media_type="text/plain", headers=_LIVE_HEADERS)
+    if repo.get_latest() is not None:
         return Response(status_code=status.HTTP_204_NO_CONTENT, headers=_LIVE_HEADERS)
-    return Response(content=record.answer_text, media_type="text/plain", headers=_LIVE_HEADERS)
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="No question detected yet",
+        headers=_LIVE_HEADERS,
+    )
 
 
 @router.get(

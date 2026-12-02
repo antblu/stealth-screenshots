@@ -152,7 +152,7 @@ class DetectionConfig(BaseModel):
     phash_threshold: int = Field(default=4, ge=0, le=64)
     ssim_threshold: float = Field(default=0.985, ge=0.0, le=1.0)
     stability_frames: int = Field(default=2, ge=1, le=20)
-    text_similarity_threshold: float = Field(default=100.0, ge=0.0, le=100.0)
+    text_similarity_threshold: float = Field(default=92.0, ge=0.0, le=100.0)
     dedup_window_size: int = Field(default=50, ge=1, le=1000)
     min_question_confidence: float = Field(default=0.4, ge=0.0, le=1.0)
     min_text_length: int = Field(default=8, ge=1)
@@ -170,11 +170,10 @@ class LLMConfig(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1)
     stream: bool = False
     timeout: float = Field(default=60.0, gt=0)
-    max_retries: int = Field(default=3, ge=0, le=10)
+    max_retries: int = Field(default=0, ge=0, le=10)
     retry_backoff_base: float = Field(default=1.0, gt=0)
     max_concurrent_requests: int = Field(default=1, ge=1, le=16)
     rate_limit_backoff_base: float = Field(default=10.0, gt=0, le=60)
-    followup_debounce: float = Field(default=0.75, ge=0, le=10)
 
     @field_validator("endpoint")
     @classmethod
