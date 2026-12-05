@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import logging
 import math
@@ -18,6 +19,7 @@ from typing import Any
 import httpx
 
 from app.config import LLMConfig
+from app.detection.classifier import is_safe_text_only_question
 from app.metrics import MetricsRegistry
 from app.tls import mounted_ca_context
 
@@ -110,27 +112,37 @@ async def _wait_for_retry(delay: float, superseded: asyncio.Event | None) -> Non
         pass
 
 
-def _image_part(image_bytes: bytes, media_type: str) -> dict[str, Any]:
+def _image_part(
+    image_bytes: bytes,
+    media_type: str,
+    *,
+    detail: str | None = None,
+) -> dict[str, Any]:
     encoded_image = base64.b64encode(image_bytes).decode("ascii")
+    image_url: dict[str, Any] = {"url": f"data:{media_type};base64,{encoded_image}"}
+    if detail is not None:
+        image_url["detail"] = detail
     return {
         "type": "image_url",
-        "image_url": {"url": f"data:{media_type};base64,{encoded_image}"},
+        "image_url": image_url,
     }
 
 
 def build_chat_payload(
     *,
-    jpeg_bytes: bytes,
+    jpeg_bytes: bytes = b"",
     model: str,
     system_prompt: str,
     temperature: float = 0.0,
     stream: bool = False,
     max_tokens: int | None = None,
     image_media_type: str | None = None,
+    image_detail: str | None = None,
+    prompt_cache_key: str | None = None,
     prior_views: tuple[ChatView, ...] = (),
+    text_only_content: str | None = None,
 ) -> dict[str, Any]:
-    """Construct the OpenAI-compatible multimodal Chat Completions payload."""
-    media_type = image_media_type or _infer_media_type(jpeg_bytes)
+    """Construct the OpenAI-compatible Chat Completions payload (vision or text-only)."""
     if prior_views:
         system_prompt += (
             "\n\nThe screenshots in this conversation show successive views of the same "
@@ -139,15 +151,21 @@ def build_chat_payload(
             "requires it; otherwise keep the same answer using the required output format."
         )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
-    image_parts = []
-    for view in prior_views:
-        image_parts.append(_image_part(view.image_bytes, view.media_type))
-        if view.answer_text:
-            messages.append({"role": "user", "content": image_parts})
-            messages.append({"role": "assistant", "content": view.answer_text[:4096]})
-            image_parts = []
-    image_parts.append(_image_part(jpeg_bytes, media_type))
-    messages.append({"role": "user", "content": image_parts})
+    if text_only_content is not None and not prior_views:
+        messages.append({"role": "user", "content": text_only_content})
+    else:
+        media_type = image_media_type or _infer_media_type(jpeg_bytes)
+        image_parts = []
+        for view in prior_views:
+            image_parts.append(
+                _image_part(view.image_bytes, view.media_type, detail=image_detail)
+            )
+            if view.answer_text:
+                messages.append({"role": "user", "content": image_parts})
+                messages.append({"role": "assistant", "content": view.answer_text[:4096]})
+                image_parts = []
+        image_parts.append(_image_part(jpeg_bytes, media_type, detail=image_detail))
+        messages.append({"role": "user", "content": image_parts})
     payload: dict[str, Any] = {
         "model": model,
         "temperature": temperature,
@@ -156,6 +174,8 @@ def build_chat_payload(
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
+    if prompt_cache_key:
+        payload["prompt_cache_key"] = prompt_cache_key
     return payload
 
 
@@ -186,6 +206,33 @@ def extract_response_text(data: dict[str, Any]) -> str:
         if joined:
             return joined
     raise LLMClientError("LLM response content is empty or unsupported")
+
+
+def extract_stream_delta_text(chunk: dict[str, Any]) -> str:
+    """Extract incremental token text from an OpenAI-compatible SSE chunk."""
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return ""
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return ""
+    container = choice.get("delta")
+    if not isinstance(container, dict):
+        container = choice.get("message")
+    if not isinstance(container, dict):
+        return ""
+    content = container.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") in ("text", "output_text", None)
+            and isinstance(part.get("text"), str)
+        )
+    return ""
 
 
 class MultimodalLLMClient:
@@ -230,6 +277,8 @@ class MultimodalLLMClient:
             }
             if self._transport is not None:
                 client_kwargs["transport"] = self._transport
+            elif importlib.util.find_spec("h2") is not None:
+                client_kwargs["http2"] = True
             self._client = httpx.AsyncClient(**client_kwargs)
         return self._client
 
@@ -250,26 +299,74 @@ class MultimodalLLMClient:
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
 
+    def text_only_allowed(
+        self,
+        text: str,
+        *,
+        has_visual_figure: bool,
+        ocr_mean_score: float,
+    ) -> bool:
+        """Return True when config and strict visual-safety rules permit text-only mode."""
+        if not self._config.text_only_fast_path:
+            return False
+        return is_safe_text_only_question(
+            text,
+            has_visual_figure=has_visual_figure,
+            ocr_mean_score=ocr_mean_score,
+            min_ocr_score=self._config.text_only_min_ocr_score,
+        )
+
+    def select_model(
+        self,
+        *,
+        mode: str = "vision",
+        model_override: str | None = None,
+    ) -> str:
+        """Select primary model for the given submission mode and optional override."""
+        override = (model_override or "").strip()
+        if override:
+            return override
+        if mode == "text_only":
+            fast = (self._config.fast_model or "").strip()
+            if fast:
+                return fast
+        return self._config.model
+
     async def answer_question(
         self,
-        jpeg_bytes: bytes,
+        jpeg_bytes: bytes = b"",
         *,
         image_media_type: str | None = None,
+        image_detail: str | None = None,
+        model: str | None = None,
         prior_views: tuple[ChatView, ...] = (),
+        text_only_content: str | None = None,
         superseded: asyncio.Event | None = None,
+        on_delta: Callable[[str], None] | None = None,
     ) -> LLMResponse:
-        """Submit image bytes to the configured LLM endpoint with retries."""
-        payload = build_chat_payload(
-            jpeg_bytes=jpeg_bytes,
-            model=self._config.model,
-            system_prompt=self._system_prompt,
-            temperature=self._config.temperature,
-            stream=self._config.stream,
-            max_tokens=self._config.max_tokens,
-            image_media_type=image_media_type,
-            prior_views=prior_views,
-        )
-        body_bytes = json.dumps(payload).encode("utf-8")
+        """Submit question payload (vision or text-only) with retries, streaming, and fallback."""
+        mode = "text_only" if (text_only_content is not None and not prior_views) else "vision"
+        active_model = self.select_model(mode=mode, model_override=model)
+        fallback_model = (self._config.fallback_model or "").strip() or None
+        used_fallback_model = False
+
+        def _build_body(target_model: str) -> bytes:
+            payload = build_chat_payload(
+                jpeg_bytes=jpeg_bytes,
+                model=target_model,
+                system_prompt=self._system_prompt,
+                temperature=self._config.temperature,
+                stream=self._config.stream,
+                max_tokens=self._config.max_tokens,
+                image_media_type=image_media_type,
+                image_detail=(
+                    image_detail if image_detail is not None else self._config.image_detail
+                ),
+                prompt_cache_key=self._config.prompt_cache_key,
+                prior_views=prior_views,
+                text_only_content=text_only_content if mode == "text_only" else None,
+            )
+            return json.dumps(payload).encode("utf-8")
 
         headers = {"Content-Type": "application/json"}
         api_key = self._config.api_key.get_secret_value().strip()
@@ -284,6 +381,7 @@ class MultimodalLLMClient:
         first_upload_mono: float | None = None
         last_error: Exception | None = None
         attempts = 0
+        retry_attempt = 0
 
         def check_current() -> None:
             if superseded is not None and superseded.is_set():
@@ -294,11 +392,24 @@ class MultimodalLLMClient:
             if first_upload_mono is None:
                 first_upload_mono = ts
 
-        for attempt in range(self._config.max_retries + 1):
+        while True:
             check_current()
             while (cooldown := self._rate_limited_until - time.monotonic()) > 0:
                 await _wait_for_retry(cooldown, superseded)
                 check_current()
+
+            can_fallback = bool(
+                fallback_model
+                and not used_fallback_model
+                and fallback_model != active_model
+            )
+            fallback_timeout = self._config.fallback_timeout_seconds
+            enforce_timeout = (
+                min(self._config.timeout, fallback_timeout)
+                if (can_fallback and fallback_timeout is not None)
+                else self._config.timeout
+            )
+            body_bytes = _build_body(active_model)
 
             try:
                 req = client.build_request(
@@ -306,6 +417,7 @@ class MultimodalLLMClient:
                     self._config.endpoint,
                     content=body_bytes,
                     headers=headers,
+                    timeout=httpx.Timeout(enforce_timeout),
                 )
                 if isinstance(req.stream, httpx.AsyncByteStream):
                     req.stream = _UploadTimingStream(req.stream, _on_upload_done)
@@ -315,25 +427,76 @@ class MultimodalLLMClient:
                     if attempts:
                         self._metrics.inc("llm_retries")
                 attempts += 1
-                response = await client.send(req)
-                if first_upload_mono is None:
-                    first_upload_mono = time.perf_counter()
 
-                if response.status_code == httpx.codes.TOO_MANY_REQUESTS:
-                    self._pause_for_rate_limit(response)
-                if response.status_code in _RETRYABLE_STATUS_CODES:
-                    raise httpx.HTTPStatusError(
-                        f"Retryable HTTP {response.status_code}",
-                        request=response.request,
-                        response=response,
-                    )
-                if response.status_code >= 400:
-                    raise LLMClientError(
-                        f"LLM endpoint returned HTTP {response.status_code}"
-                    )
+                async def _execute_once() -> str:
+                    nonlocal first_upload_mono
+                    response = await client.send(req, stream=self._config.stream)
+                    try:
+                        if first_upload_mono is None:
+                            first_upload_mono = time.perf_counter()
 
-                data = response.json()
-                text = extract_response_text(data)
+                        if response.status_code == httpx.codes.TOO_MANY_REQUESTS:
+                            if self._config.stream:
+                                await response.aread()
+                            if can_fallback:
+                                raise httpx.HTTPStatusError(
+                                    "Primary HTTP 429",
+                                    request=response.request,
+                                    response=response,
+                                )
+                            self._pause_for_rate_limit(response)
+                        if response.status_code in _RETRYABLE_STATUS_CODES:
+                            if self._config.stream:
+                                await response.aread()
+                            raise httpx.HTTPStatusError(
+                                f"Retryable HTTP {response.status_code}",
+                                request=response.request,
+                                response=response,
+                            )
+                        if response.status_code >= 400:
+                            if self._config.stream:
+                                await response.aread()
+                            raise LLMClientError(
+                                f"LLM endpoint returned HTTP {response.status_code}"
+                            )
+
+                        content_type = response.headers.get("content-type", "").lower()
+                        if self._config.stream and "text/event-stream" in content_type:
+                            delta_parts: list[str] = []
+                            async for raw_line in response.aiter_lines():
+                                check_current()
+                                line = raw_line.strip()
+                                if not line or line.startswith(":") or not line.startswith("data:"):
+                                    continue
+                                data_str = line[5:].strip()
+                                if data_str == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data_str)
+                                except ValueError as exc:
+                                    raise LLMClientError(f"Malformed SSE JSON chunk: {exc}") from exc
+                                delta = extract_stream_delta_text(chunk)
+                                if delta:
+                                    delta_parts.append(delta)
+                                    if on_delta is not None:
+                                        on_delta(delta)
+                            parsed_text = "".join(delta_parts).strip()
+                            if not parsed_text:
+                                raise LLMClientError("LLM stream content is empty")
+                            return parsed_text
+                        if self._config.stream:
+                            await response.aread()
+                        data = response.json()
+                        return extract_response_text(data)
+                    finally:
+                        if self._config.stream:
+                            await response.aclose()
+
+                if can_fallback and fallback_timeout is not None:
+                    text = await asyncio.wait_for(_execute_once(), timeout=enforce_timeout)
+                else:
+                    text = await _execute_once()
+
                 if time.monotonic() >= self._rate_limited_until:
                     self._rate_limit_streak = 0
                 completed_mono = time.perf_counter()
@@ -344,7 +507,7 @@ class MultimodalLLMClient:
                 return LLMResponse(
                     text=text,
                     latency_ms=latency_ms,
-                    model=self._config.model,
+                    model=active_model,
                     first_upload_completed_mono=first_upload_mono,
                     response_completed_mono=completed_mono,
                 )
@@ -352,24 +515,37 @@ class MultimodalLLMClient:
                 if self._metrics is not None:
                     self._metrics.inc("llm_requests_failed")
                 raise
-            except (httpx.TransportError, httpx.TimeoutException, httpx.HTTPStatusError) as exc:
+            except (httpx.TransportError, httpx.TimeoutException, TimeoutError, httpx.HTTPStatusError) as exc:
                 last_error = exc
                 check_current()
-                if attempt == self._config.max_retries:
-                    break
-                rate_limited = (
+                is_429 = (
                     isinstance(exc, httpx.HTTPStatusError)
                     and exc.response.status_code == httpx.codes.TOO_MANY_REQUESTS
                 )
-                if not rate_limited:
-                    backoff = self._config.retry_backoff_base * (2**attempt)
+                is_timeout = isinstance(exc, (httpx.TimeoutException, TimeoutError))
+                if can_fallback and (is_429 or is_timeout):
+                    assert fallback_model is not None
+                    logger.warning(
+                        "Primary model %s failed (%s); falling back once to %s",
+                        active_model,
+                        "HTTP 429" if is_429 else "timeout",
+                        fallback_model,
+                    )
+                    used_fallback_model = True
+                    active_model = fallback_model
+                    continue
+                if retry_attempt >= self._config.max_retries:
+                    break
+                if not is_429:
+                    backoff = self._config.retry_backoff_base * (2**retry_attempt)
                     logger.warning(
                         "LLM request attempt %d failed (%s); retrying in %.1fs",
-                        attempt + 1,
+                        retry_attempt + 1,
                         type(exc).__name__,
                         backoff,
                     )
                     await _wait_for_retry(backoff, superseded)
+                retry_attempt += 1
             except Exception as exc:
                 last_error = exc
                 break

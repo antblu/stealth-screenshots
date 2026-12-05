@@ -86,6 +86,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         tasks: list[asyncio.Task[None]] = []
         if start_background:
+            await container.llm_client.start()
             tasks.append(
                 asyncio.create_task(
                     container.mjpeg_client.run(), name="mjpeg-ingestion"

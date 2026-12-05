@@ -44,3 +44,7 @@ class QuestionResponse(BaseModel):
 class HistoryResponse(BaseModel):
     items: list[QuestionResponse]
     total: int
+
+
+class RetryFullRequest(BaseModel):
+    model: str | None = None

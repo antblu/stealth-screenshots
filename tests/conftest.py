@@ -49,6 +49,11 @@ def make_test_config(
     llm_api_key: str = "test-llm-key",
     server_token: str = "test-server-token",
     stability_frames: int = 2,
+    settle_seconds: float = 0.0,
+    retrigger_cooldown_seconds: float = 0.0,
+    text_detail_min_tiles: int = 3,
+    visual_change_phash_threshold: int = 12,
+    crop_before_ocr: bool = False,
 ) -> AppConfig:
     return AppConfig(
         source=SourceConfig(
@@ -60,9 +65,14 @@ def make_test_config(
         detection=DetectionConfig(
             visual_change_detection=True,
             ocr_enabled=True,
+            crop_before_ocr=crop_before_ocr,
             stability_check=True,
             deduplication=True,
             stability_frames=stability_frames,
+            settle_seconds=settle_seconds,
+            retrigger_cooldown_seconds=retrigger_cooldown_seconds,
+            text_detail_min_tiles=text_detail_min_tiles,
+            visual_change_phash_threshold=visual_change_phash_threshold,
         ),
         llm=LLMConfig(
             endpoint=llm_endpoint,

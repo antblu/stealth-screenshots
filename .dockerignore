@@ -6,4 +6,3 @@
 !app/**/*.py
 !configuration.yaml
 !system_prompt.txt
-!nanokvm_system_prompt.txt

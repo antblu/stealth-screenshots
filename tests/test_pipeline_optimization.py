@@ -193,6 +193,43 @@ async def test_decoupled_worker_out_of_order_completion_and_latest_semantics() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ocr_line_separator", [" ", "\n"], ids=["single-line", "wrapped"])
+async def test_graphic_selection_prompt_reaches_llm_endpoint(ocr_line_separator: str) -> None:
+    lines = [
+        "Please indicate which of the solar system's objects pictured here",
+        "are moons of the planet Jupiter. Indicate your selections by selecting",
+        "them from the graphic shown. You may select up to four objects.",
+    ]
+    frame = make_question_jpeg(lines, width=1200)
+    config = make_test_config()
+    ocr = FakeOcrEngine(default_text=ocr_line_separator.join(lines))
+    metrics = MetricsRegistry()
+    sent_images: list[bytes] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url == config.llm.endpoint
+        image_url = json.loads(request.content)["messages"][1]["content"][0]["image_url"]["url"]
+        sent_images.append(base64.b64decode(image_url.split(",", 1)[1]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    transport = httpx.MockTransport(handle)
+    async with MultimodalLLMClient(config.llm, "Answer only.", metrics=metrics, transport=transport) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(config.detection, ocr_engine=ocr),
+            llm_client=client,
+            repository=InMemoryQuestionRepository(),
+            metrics=metrics,
+            model_name=config.llm.model,
+        )
+        for frame_id in range(1, 4):
+            await worker.process_one(frame_id, frame)
+
+    assert sent_images == [frame]
+    assert metrics.questions_detected == metrics.llm_requests_succeeded == 1
+
+
+@pytest.mark.asyncio
 async def test_same_question_screen_changes_do_not_add_llm_requests() -> None:
     first_text = "Question 1: What is the capital of France?"
     second_text = "Question 2: Which value represents the speed of light?"
@@ -269,7 +306,8 @@ async def test_only_new_questions_send_requests_across_idle_selection_and_loadin
         image = decode_jpeg(jpeg)
         assert image is not None
         mapping[int(image.mean())] = text
-    config = make_test_config(stability_frames=1)
+    config = make_test_config(stability_frames=1, visual_change_phash_threshold=64)
+    config.detection.scroll_continuation_enabled = False
     repo = InMemoryQuestionRepository()
     metrics = MetricsRegistry()
     requests = []
@@ -495,3 +533,432 @@ def test_upload_crop_and_png_data_url() -> None:
     )
     url = payload["messages"][1]["content"][0]["image_url"]["url"]
     assert url.startswith("data:image/png;base64,")
+
+
+@pytest.mark.asyncio
+async def test_failed_llm_upload_releases_dedup_reservation_and_retries() -> None:
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.llm.max_retries = 0
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(500, json={"error": "upstream_error"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "4"}}]})
+
+    jpg = make_question_jpeg(["Question 1: What is 2 + 2?"])
+    ocr = FakeOcrEngine(default_text="Question 1: What is 2 + 2?")
+    repo = InMemoryQuestionRepository()
+    metrics = MetricsRegistry()
+
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer only.", metrics=metrics, transport=httpx.MockTransport(handler)
+    ) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
+            llm_client=client,
+            repository=repo,
+            metrics=metrics,
+            model_name=cfg.llm.model,
+        )
+        await worker.process_one(1, jpg)
+        assert attempts == 1
+        assert repo.get_latest_completed() is None
+
+        # Next identical frame must retry (not blocked by scene_already_triggered or dedup)
+        await worker.process_one(2, jpg)
+        assert attempts == 2
+        latest = repo.get_latest_completed()
+        assert latest is not None and latest.answer_text == "4"
+
+        # Subsequent frame is now deduped because Q1 was committed on success
+        await worker.process_one(3, jpg)
+        assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_superseded_upload_releases_dedup_reservation() -> None:
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    q0 = make_question_jpeg(["Question 0: What is 1 + 1?"], bg_color=(255, 255, 255))
+    q1 = make_question_jpeg(["Question 1: What is 2 + 2?"], bg_color=(230, 235, 240))
+    q2 = make_question_jpeg(["Question 2: What is 3 + 3?"], bg_color=(200, 210, 220))
+    img0, img1, img2 = decode_jpeg(q0), decode_jpeg(q1), decode_jpeg(q2)
+    assert img0 is not None and img1 is not None and img2 is not None
+    ocr = FakeOcrEngine(
+        mapping={
+            int(img0.mean()): "Question 0: What is 1 + 1?",
+            int(img1.mean()): "Question 1: What is 2 + 2?",
+            int(img2.mean()): "Question 2: What is 3 + 3?",
+        }
+    )
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    sent: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        img_url = json.loads(request.content)["messages"][1]["content"][0]["image_url"]["url"]
+        payload = base64.b64decode(img_url.split(",", 1)[1])
+        sent.append(payload)
+        if len(sent) == 1:
+            first_started.set()
+            await release_first.wait()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer only.", transport=httpx.MockTransport(handler)
+    ) as client:
+        detector = QuestionDetector(cfg.detection, ocr_engine=ocr)
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=detector,
+            llm_client=client,
+            repository=InMemoryQuestionRepository(),
+            metrics=MetricsRegistry(),
+            model_name=cfg.llm.model,
+        )
+        task = asyncio.create_task(worker.run())
+        await asyncio.sleep(0)
+        try:
+            # Q0 is in-flight; Q1 sits in queue; Q2 displaces (supersedes) Q1
+            await worker.process_one(1, q0)
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            await worker.process_one(2, q1)
+            await worker.process_one(3, q2)
+            assert worker._metrics.submissions_superseded == 1
+
+            release_first.set()
+            for _ in range(50):
+                if len(sent) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert sent == [q0, q2]
+
+            # Revisiting Q1 must trigger because Q1 was displaced (never committed)
+            await worker.process_one(4, q1)
+            for _ in range(50):
+                if len(sent) >= 3:
+                    break
+                await asyncio.sleep(0.02)
+            assert sent == [q0, q2, q1]
+
+            # Revisiting Q2 is deduped because Q2 completed and committed
+            await worker.process_one(5, q2)
+            await asyncio.sleep(0.05)
+            assert len(sent) == 3
+        finally:
+            release_first.set()
+            worker.stop()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_structured_decision_logging_emits_expected_fields(caplog) -> None:
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="app.processing.worker")
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.detection.upload_crop = UploadCropConfig(mode="content", max_dim=1280, padding=0.04)
+
+    non_q = make_question_jpeg(["Are you sure?"], bg_color=(245, 245, 245))
+    q1 = make_question_jpeg(["Question 1: What is the slope of this graph?"], bg_color=(255, 255, 255))
+    q1_dup = make_question_jpeg(["Question 1: What is the slope of this graph?"], bg_color=(210, 215, 220))
+    img_non = decode_jpeg(non_q)
+    img_q1 = decode_jpeg(q1)
+    img_dup = decode_jpeg(q1_dup)
+    assert img_non is not None and img_q1 is not None and img_dup is not None
+
+    ocr = FakeOcrEngine(
+        mapping={
+            int(img_non.mean()): "Are you sure?",
+            int(img_q1.mean()): "Question 1: What is the slope of this graph?",
+            int(img_dup.mean()): "Question 1: What is the slope of this graph?",
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "2"}}]})
+
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer only.", transport=httpx.MockTransport(handler)
+    ) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
+            llm_client=client,
+            repository=InMemoryQuestionRepository(),
+            metrics=MetricsRegistry(),
+            model_name=cfg.llm.model,
+        )
+        await worker.process_one(1, non_q)
+        await worker.process_one(2, q1)
+        await worker.process_one(3, q1_dup)
+
+    logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "decision=not_a_question" in logs
+    assert "decision=sent" in logs
+    assert "decision=duplicate" in logs
+    assert "settle_ms=" in logs
+    assert "ocr=" in logs
+    assert "conf=" in logs
+    assert "signals=" in logs
+    assert "size=" in logs
+    assert "bytes=" in logs
+
+
+@pytest.mark.asyncio
+async def test_cached_replay_re_emits_answer_for_a_b_a_with_zero_llm_calls() -> None:
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    qa = make_question_jpeg(["Question 1: What is 2 + 2?"], bg_color=(255, 255, 255))
+    qb = make_question_jpeg(["Question 2: What is 3 + 3?"], bg_color=(210, 220, 230))
+    img_a = decode_jpeg(qa)
+    img_b = decode_jpeg(qb)
+    assert img_a is not None and img_b is not None
+    ocr = FakeOcrEngine(
+        mapping={
+            int(img_a.mean()): "Question 1: What is 2 + 2?",
+            int(img_b.mean()): "Question 2: What is 3 + 3?",
+        }
+    )
+
+    llm_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal llm_calls
+        llm_calls += 1
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "4" if llm_calls == 1 else "6"}}]},
+        )
+
+    repo = InMemoryQuestionRepository()
+    metrics = MetricsRegistry()
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer only.", metrics=metrics, transport=httpx.MockTransport(handler)
+    ) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
+            llm_client=client,
+            repository=repo,
+            metrics=metrics,
+            model_name=cfg.llm.model,
+        )
+        # A -> B -> A
+        await worker.process_one(1, qa)
+        assert repo.get_latest_completed().answer_text == "4"  # type: ignore[union-attr]
+        await worker.process_one(2, qb)
+        assert repo.get_latest_completed().answer_text == "6"  # type: ignore[union-attr]
+        assert llm_calls == 2
+
+        await worker.process_one(3, qa)
+        assert llm_calls == 2  # Zero upstream LLM calls!
+        replayed = repo.get_latest_completed()
+        assert replayed is not None
+        assert replayed.answer_text == "4"
+        assert replayed.latency_ms == 0.0
+        assert metrics.cached_replays == 1
+
+
+@pytest.mark.asyncio
+async def test_scroll_continuation_attaches_prior_views_to_active_conversation() -> None:
+    now = 100.0
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    q_top = make_question_jpeg(["Question 4: Calculate the net force shown."], bg_color=(255, 255, 255))
+    q_choices = make_question_jpeg(
+        ["A. 10 N", "B. 20 N", "C. 30 N", "D. 40 N"],
+        bg_color=(220, 225, 230),
+    )
+    settings_jpg = make_question_jpeg(
+        ["Settings", "1) Home", "2) Display", "3) Audio"],
+        bg_color=(190, 200, 210),
+    )
+    img_top = decode_jpeg(q_top)
+    img_choices = decode_jpeg(q_choices)
+    img_settings = decode_jpeg(settings_jpg)
+    assert img_top is not None and img_choices is not None and img_settings is not None
+
+    ocr = FakeOcrEngine(
+        mapping={
+            int(img_top.mean()): "Question 4: Calculate the net force shown.",
+            int(img_choices.mean()): "A. 10 N\nB. 20 N\nC. 30 N\nD. 40 N",
+            int(img_settings.mean()): "Settings\n1) Home\n2) Display\n3) Audio",
+        }
+    )
+
+    # Without an active question, choices-only must remain rejected (1h safeguard)
+    fresh_detector = QuestionDetector(cfg.detection, ocr_engine=ocr, clock=lambda: now)
+    assert fresh_detector.evaluate_frame(q_choices).reason == "not_a_question"
+
+    captured_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_payloads.append(body)
+        idx = len(captured_payloads)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "Need choices." if idx == 1 else "B. 20 N"}}
+                ]
+            },
+        )
+
+    repo = InMemoryQuestionRepository()
+    metrics = MetricsRegistry()
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer only.", metrics=metrics, transport=httpx.MockTransport(handler)
+    ) as client:
+        detector = QuestionDetector(cfg.detection, ocr_engine=ocr, clock=lambda: now)
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=detector,
+            llm_client=client,
+            repository=repo,
+            metrics=metrics,
+            model_name=cfg.llm.model,
+        )
+        await worker.process_one(1, q_top)
+        rec1 = repo.get_latest_completed()
+        assert rec1 is not None
+
+        # Within 15s window: settings menu must still NOT fire scroll_continuation
+        now = 102.0
+        await worker.process_one(2, settings_jpg)
+        assert len(captured_payloads) == 1
+
+        # Within 15s window: choices-only lower scroll attaches prior_views and conversation_id
+        now = 105.0
+        await worker.process_one(3, q_choices)
+        assert len(captured_payloads) == 2
+        rec2 = repo.get_latest_completed()
+        assert rec2 is not None
+        assert rec2.id != rec1.id
+        assert rec2.conversation_id == rec1.conversation_id
+        assert rec2.answer_text == "B. 20 N"
+
+        # Verify multi-turn prior_views were included in the second LLM request
+        msgs = captured_payloads[1]["messages"]
+        assert len(msgs) == 4  # system, user(view1), assistant(ans1), user(view2)
+        assert msgs[2] == {"role": "assistant", "content": "Need choices."}
+
+
+@pytest.mark.asyncio
+async def test_text_only_fast_path_and_visual_escalation_safety() -> None:
+    from app.detection.ocr import OcrResult
+
+    class ScoredStubOcr:
+        name = "scored-stub"
+
+        def __init__(self) -> None:
+            self.entries: dict[int, OcrResult] = {}
+
+        def extract_text(self, image) -> str:
+            return self.extract_details(image).text
+
+        def extract_details(self, image) -> OcrResult:
+            key = int(image.mean())
+            return self.entries.get(key, OcrResult(text="", boxes=[], scores=[], mean_score=0.0))
+
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.detection.crop_before_ocr = False
+    cfg.llm.text_only_fast_path = True
+    cfg.llm.text_only_min_ocr_score = 0.90
+    cfg.llm.fast_model = "fast-text-model"
+
+    import cv2
+
+    plain_jpg = make_question_jpeg(["Question 1: Capital of Japan?"], bg_color=(255, 255, 255))
+    low_score_jpg = make_question_jpeg(["Question 2: Capital of Italy?"], bg_color=(240, 240, 240))
+    keyword_jpg = make_question_jpeg(["Question 3: Which figure is shown below?"], bg_color=(225, 225, 225))
+    code_jpg = make_question_jpeg(["Question 4: Output of for i in range(3): print(i)"], bg_color=(210, 210, 210))
+    fig_base = decode_jpeg(make_question_jpeg(["Question 5: Match this item."], bg_color=(195, 195, 195)))
+    assert fig_base is not None
+    cv2.rectangle(fig_base, (220, 160), (420, 320), (20, 20, 20), 3)
+    from app.detection.visual import encode_jpeg
+
+    fig_jpg = encode_jpeg(fig_base)
+    cont_jpg = make_question_jpeg(["A. Alpha", "B. Beta", "C. Gamma", "D. Delta"], bg_color=(180, 180, 180))
+
+    ocr = ScoredStubOcr()
+    for jpg, text, score in (
+        (plain_jpg, "Question 1: Capital of Japan?\nA. Kyoto\nB. Tokyo", 0.96),
+        (low_score_jpg, "Question 2: Capital of Italy?\nA. Rome\nB. Milan", 0.82),
+        (keyword_jpg, "Question 3: Which figure is shown below?", 0.97),
+        (code_jpg, "Question 4: Output of:\nfor i in range(3): print(i)", 0.97),
+        (fig_jpg, "Question 5: Match this item.", 0.98),
+        (cont_jpg, "A. Alpha\nB. Beta\nC. Gamma\nD. Delta", 0.98),
+    ):
+        img = decode_jpeg(jpg)
+        assert img is not None
+        ocr.entries[int(img.mean())] = OcrResult(
+            text=text, boxes=[[0, 0, 800, 140]], scores=[score], mean_score=score
+        )
+
+    sent_payloads: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        sent_payloads.append(body)
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    repo = InMemoryQuestionRepository()
+    metrics = MetricsRegistry()
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer only.", metrics=metrics, transport=httpx.MockTransport(handler)
+    ) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
+            llm_client=client,
+            repository=repo,
+            metrics=metrics,
+            model_name=cfg.llm.model,
+        )
+        await worker.process_one(1, plain_jpg)
+        await worker.process_one(2, low_score_jpg)
+        await worker.process_one(3, keyword_jpg)
+        await worker.process_one(4, code_jpg)
+        await worker.process_one(5, fig_jpg)
+        await worker.process_one(6, cont_jpg)
+        await worker.retry_full()
+
+    assert len(sent_payloads) == 7
+    # 1. Clean plain-text high-score MCQ uses text_only + fast_model (no image_url)
+    assert sent_payloads[0]["model"] == "fast-text-model"
+    assert isinstance(sent_payloads[0]["messages"][1]["content"], str)
+    # 2..5. Low OCR score, visual cue keyword, code block, and drawn figure all escalate to vision
+    for idx in (1, 2, 3, 4):
+        assert sent_payloads[idx]["model"] == cfg.llm.model
+        assert sent_payloads[idx]["messages"][1]["content"][0]["type"] == "image_url"
+    # 6. Scroll continuation (prior_views) escalates to vision
+    assert len(sent_payloads[5]["messages"]) == 4
+    assert sent_payloads[5]["messages"][-1]["content"][-1]["type"] == "image_url"
+    # 7. Manual retry-full stays vision with detail=high
+    assert sent_payloads[6]["messages"][-1]["content"][-1]["image_url"]["detail"] == "high"
+
+
+def test_replay_benchmark_cli_smoke(tmp_path, capsys) -> None:
+    from scripts.replay_benchmark import main as bench_main
+
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    q1 = make_question_jpeg(["Question 1: What is the capital of France?", "A. Berlin", "B. Paris"], width=1280, height=720)
+    noise = make_question_jpeg(["Loading next question..."], width=1280, height=720, bg_color=(240, 240, 240))
+    for i in range(5):
+        (frames_dir / f"f_{i:03d}.jpg").write_bytes(q1)
+    for i in range(5, 8):
+        (frames_dir / f"f_{i:03d}.jpg").write_bytes(noise)
+
+    rc = bench_main(["--input", str(frames_dir), "--fps", "5"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Total frames" in out
+    assert "Vision triggers" in out
+    assert "Text-only triggers" in out
+    assert "Estimated token savings" in out

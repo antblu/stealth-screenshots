@@ -181,3 +181,180 @@ async def test_processing_worker_end_to_end() -> None:
     assert latest.answer_text == "42"
     assert metrics.questions_detected == 1
     assert metrics.llm_requests_succeeded == 1
+
+
+@pytest.mark.asyncio
+async def test_sse_events_endpoint_streams_deltas_and_cached_replay() -> None:
+    import asyncio
+    import json
+
+    cfg = make_test_config(server_token="sse-secret")
+    app = create_app(cfg, start_background=False)
+    repo = app.state.container.repository
+
+    # ASGITransport awaits app completion before returning response headers, so drive
+    # the live StreamingResponse via ASGI scope/receive/send directly.
+    receive_queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    status_code: int | None = None
+    data_lines: list[str] = []
+    connected = asyncio.Event()
+    five_received = asyncio.Event()
+
+    async def receive() -> dict[str, object]:
+        return await receive_queue.get()
+
+    async def send(message: dict[str, object]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])  # type: ignore[arg-type]
+        elif message["type"] == "http.response.body":
+            chunk = bytes(message.get("body", b"")).decode("utf-8")  # type: ignore[arg-type]
+            for line in chunk.splitlines():
+                if line.startswith("data:"):
+                    data_lines.append(line)
+                    connected.set()
+            if len(data_lines) >= 5:
+                five_received.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "path": "/events",
+        "raw_path": b"/events",
+        "query_string": b"",
+        "headers": [(b"authorization", b"Bearer sse-secret")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+        "scheme": "http",
+    }
+
+    asgi_task = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(connected.wait(), timeout=2.0)
+
+    rec = repo.create_pending(frame_id=1, ocr_text="Q1?", confidence=0.9, model=cfg.llm.model)
+    repo.update_partial_answer(rec.id, answer_text="B.", delta="B.")
+    repo.mark_completed(rec.id, answer_text="B. Paris", latency_ms=100.0)
+    repo.replay_completed(rec.id, frame_id=2)
+
+    await asyncio.wait_for(five_received.wait(), timeout=2.0)
+    await receive_queue.put({"type": "http.disconnect"})
+    await asyncio.wait_for(asgi_task, timeout=2.0)
+
+    assert status_code == 200
+    events = [json.loads(line[5:].strip())["event"] for line in data_lines]
+    assert events == ["connected", "question_pending", "answer_delta", "answer_completed", "cached_replay"]
+
+
+@pytest.mark.asyncio
+async def test_manual_capture_endpoints_and_near_misses_debug_api() -> None:
+    import json
+
+    from app.detection.state import QuestionDetector
+    from app.detection.visual import decode_jpeg
+    from app.llm.client import MultimodalLLMClient
+    from app.processing.worker import ProcessingWorker
+    from tests.conftest import FakeOcrEngine, make_question_jpeg
+
+    cfg = make_test_config(server_token="manual-secret", stability_frames=1, settle_seconds=0.0)
+    app = create_app(cfg, start_background=False)
+    ctx = app.state.container
+
+    recorded_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_requests.append(body)
+        idx = len(recorded_requests)
+        return httpx.Response(200, json={"choices": [{"message": {"content": f"ans-{idx}"}}]})
+
+    img_a = make_question_jpeg(["Not recognized screen"], width=1024, height=768, bg_color=(255, 255, 255))
+    img_b = make_question_jpeg(
+        ["Option overview", "A. Option one", "B. Option two", "C. Option three"],
+        width=1024,
+        height=768,
+        bg_color=(220, 225, 230),
+    )
+    dec_a = decode_jpeg(img_a)
+    dec_b = decode_jpeg(img_b)
+    assert dec_a is not None and dec_b is not None
+
+    ocr = FakeOcrEngine(
+        mapping={
+            int(dec_a.mean()): "Not recognized screen",
+            int(dec_b.mean()): "Option overview\nA. Option one\nB. Option two\nC. Option three",
+        }
+    )
+    detector = QuestionDetector(cfg.detection, ocr_engine=ocr)
+    llm_client = MultimodalLLMClient(
+        cfg.llm,
+        "Answer only.",
+        metrics=ctx.metrics,
+        transport=httpx.MockTransport(handler),
+    )
+    worker = ProcessingWorker(
+        buffer=ctx.buffer,
+        detector=detector,
+        llm_client=llm_client,
+        repository=ctx.repository,
+        metrics=ctx.metrics,
+        model_name=cfg.llm.model,
+    )
+    ctx.detector = detector
+    ctx.llm_client = llm_client
+    ctx.worker = worker
+
+    headers = {"Authorization": "Bearer manual-secret"}
+    async with llm_client:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            # 1. Auth required
+            assert (await client.post("/api/capture/force")).status_code == 401
+            assert (await client.get("/api/debug/near-misses")).status_code == 401
+
+            # 2. 409 when no captured frame yet
+            assert (await client.post("/api/capture/force", headers=headers)).status_code == 409
+            assert (await client.post("/api/capture/retry-full", headers=headers)).status_code == 409
+            assert (await client.post("/api/capture/attach-view", headers=headers)).status_code == 409
+
+            # 3. Push frame and trigger /api/capture/force
+            ctx.buffer.push_nowait(img_a)
+            force_resp = await client.post("/api/capture/force", headers=headers)
+            assert force_resp.status_code == 200
+            force_data = force_resp.json()
+            assert force_data["answer_text"] == "ans-1"
+            conv_id = force_data["conversation_id"]
+
+            # 4. Push second frame and trigger /api/capture/attach-view
+            ctx.buffer.push_nowait(img_b)
+            attach_resp = await client.post("/api/capture/attach-view", headers=headers)
+            assert attach_resp.status_code == 200
+            attach_data = attach_resp.json()
+            assert attach_data["conversation_id"] == conv_id
+            assert attach_data["answer_text"] == "ans-2"
+            assert len(recorded_requests[1]["messages"]) == 4  # prior view + answer + new view
+
+            # 5. Trigger /api/capture/retry-full with model override and verify detail=high
+            retry_resp = await client.post(
+                "/api/capture/retry-full",
+                headers=headers,
+                json={"model": "gpt-4o-override"},
+            )
+            assert retry_resp.status_code == 200
+            retry_data = retry_resp.json()
+            assert retry_data["model"] == "gpt-4o-override"
+            assert retry_data["answer_text"] == "ans-3"
+            assert recorded_requests[2]["model"] == "gpt-4o-override"
+            assert recorded_requests[2]["messages"][-1]["content"][-1]["image_url"]["detail"] == "high"
+
+            # 6. Trigger a gray-zone near-miss and inspect GET /api/debug/near-misses
+            miss_res = detector.evaluate_frame(img_b)
+            assert miss_res.reason == "not_a_question"
+            nm_resp = await client.get("/api/debug/near-misses", headers=headers)
+            assert nm_resp.status_code == 200
+            nm_body = nm_resp.json()
+            assert nm_body["total"] == 1
+            assert nm_body["items"][0]["reason"] == "not_a_question"
+            assert 0.25 <= nm_body["items"][0]["confidence"] < 0.6

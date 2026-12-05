@@ -132,3 +132,136 @@ async def test_llm_client_does_not_leak_api_key_on_auth_error() -> None:
     with pytest.raises(LLMClientError) as exc_info:
         await client.answer_question(make_question_jpeg(["Test?"]))
     assert secret not in str(exc_info.value)
+
+
+def test_build_chat_payload_optional_detail_and_cache_key() -> None:
+    from app.llm.client import build_chat_payload
+
+    plain = build_chat_payload(
+        jpeg_bytes=b"\xff\xd8\xff",
+        model="vision",
+        system_prompt="Answer.",
+    )
+    assert "prompt_cache_key" not in plain
+    assert "detail" not in plain["messages"][1]["content"][0]["image_url"]
+
+    configured = build_chat_payload(
+        jpeg_bytes=b"\xff\xd8\xff",
+        model="vision",
+        system_prompt="Answer.",
+        image_detail="high",
+        prompt_cache_key="exam-v1",
+    )
+    assert configured["prompt_cache_key"] == "exam-v1"
+    assert configured["messages"][1]["content"][0]["image_url"]["detail"] == "high"
+
+
+@pytest.mark.asyncio
+async def test_llm_client_streams_sse_deltas_and_falls_back_to_json() -> None:
+    class _ChunkStream(httpx.AsyncByteStream):
+        def __init__(self, chunks: tuple[bytes, ...]) -> None:
+            self._chunks = chunks
+
+        async def __aiter__(self):
+            for chunk in self._chunks:
+                yield chunk
+
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["stream"] is True
+        if calls == 1:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_ChunkStream(
+                    (
+                        b'data: {"choices":[{"delta":{"content":"B. "}}]}\n\n',
+                        b'data: {"choices":[{"delta":{"content":"42"}}]}\n\n',
+                        b"data: [DONE]\n\n",
+                    )
+                ),
+            )
+        # Non-streaming JSON response when stream=True must fall back gracefully
+        return httpx.Response(200, json={"choices": [{"message": {"content": "Fallback JSON"}}]})
+
+    cfg = LLMConfig(
+        endpoint="https://llm.example.com/v1/chat/completions",
+        model="vision",
+        stream=True,
+    )
+    deltas: list[str] = []
+    async with MultimodalLLMClient(
+        cfg, "Answer.", transport=httpx.MockTransport(handler)
+    ) as client:
+        resp1 = await client.answer_question(
+            make_question_jpeg(["What is 6 * 7?"]),
+            on_delta=deltas.append,
+        )
+        assert deltas == ["B. ", "42"]
+        assert resp1.text == "B. 42"
+
+        resp2 = await client.answer_question(make_question_jpeg(["Fallback?"]))
+        assert resp2.text == "Fallback JSON"
+
+
+@pytest.mark.asyncio
+async def test_tiered_routing_fast_model_for_text_only_and_fallback_on_429_and_timeout() -> None:
+    import asyncio
+
+    seen: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append(body)
+        call_idx = len(seen)
+        if call_idx == 1:
+            # text_only uses fast_model and omits image_url
+            return httpx.Response(200, json={"choices": [{"message": {"content": "fast-ok"}}]})
+        if call_idx == 2:
+            # Simulate HTTP 429 on primary model -> fallback once to fallback_model
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        if call_idx == 3:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "fallback-429-ok"}}]})
+        if call_idx == 4:
+            # Simulate slow primary exceeding fallback_timeout_seconds
+            await asyncio.sleep(0.25)
+            return httpx.Response(200, json={"choices": [{"message": {"content": "too-late"}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "fallback-timeout-ok"}}]})
+
+    cfg = LLMConfig(
+        endpoint="https://llm.example.com/v1/chat/completions",
+        model="primary-vision",
+        fast_model="fast-text-model",
+        fallback_model="reliable-fallback",
+        fallback_timeout_seconds=0.05,
+        stream=False,
+        max_retries=0,
+    )
+    async with MultimodalLLMClient(
+        cfg, "Answer only.", transport=httpx.MockTransport(handler)
+    ) as client:
+        r_text = await client.answer_question(text_only_content="What is the capital of France?")
+        assert r_text.text == "fast-ok"
+        assert r_text.model == "fast-text-model"
+        assert seen[0]["model"] == "fast-text-model"
+        assert seen[0]["messages"][1] == {
+            "role": "user",
+            "content": "What is the capital of France?",
+        }
+
+        jpg = make_question_jpeg(["Question 1: What is 2 + 2?"])
+        r_429 = await client.answer_question(jpg)
+        assert r_429.text == "fallback-429-ok"
+        assert r_429.model == "reliable-fallback"
+        assert seen[1]["model"] == "primary-vision"
+        assert seen[2]["model"] == "reliable-fallback"
+
+        r_to = await client.answer_question(jpg)
+        assert r_to.text == "fallback-timeout-ok"
+        assert r_to.model == "reliable-fallback"
+        assert seen[3]["model"] == "primary-vision"
+        assert seen[4]["model"] == "reliable-fallback"

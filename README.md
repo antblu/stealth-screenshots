@@ -41,7 +41,7 @@ For a direct `MJPEG_URL` stream, the bundled `source.sample_interval` sets the s
 
 Try increasing the zoom or using the next JPEG quality setting when individual characters are blurry. Keep video and application capture settings separate. The hardware FPS controls network traffic, while `CAPTURE_INTERVAL` controls how frequently the app checks for changes. [Sipeed NanoKVM User Guide](https://github.com/sipeed/sipeed_wiki/blob/main/docs/hardware/en/kvm/NanoKVM/user_guide.md#resolution-frame-rate-and-image-quality-settings) · [NanoKVM PCIe quality settings](https://github.com/sipeed/sipeed_wiki/blob/main/docs/hardware/en/kvm/NanoKVM_PCIe/user_guide.md#resolution-format-frame-rate-and-image-quality-settings)
 
-Existing `LLM_ENDPOINT_URL`, `LLM_API_KEY_FILE`, and `LLM_SYSTEM_PROMPT` settings continue to work. For private HTTPS certificates, mount the PEM files and point `SSL_CERT_DIR` to their directory.
+Existing `LLM_ENDPOINT_URL`, `LLM_API_KEY_FILE`, `LLM_SYSTEM_PROMPT`, and `LLM_SYSTEM_PROMPT_APPEND` settings continue to work. For private HTTPS certificates, mount the PEM files and point `SSL_CERT_DIR` to their directory.
 
 ## Running Natively
 

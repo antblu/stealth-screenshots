@@ -6,7 +6,8 @@ import logging
 import os
 import shutil
 import subprocess
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol
 
 import cv2
 import numpy as np
@@ -17,14 +18,37 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class OcrResult:
+    """Structured OCR output with recognized text, bounding boxes, and confidences."""
+
+    text: str
+    boxes: list[Any] = field(default_factory=list)
+    scores: list[float] = field(default_factory=list)
+    mean_score: float = 0.0
+
+
 class OcrEngine(Protocol):
     """Protocol for pluggable local OCR implementations."""
 
     def extract_text(self, image: np.ndarray) -> str: ...
 
 
+def extract_ocr_details(engine: OcrEngine, image: np.ndarray) -> OcrResult:
+    """Extract structured OCR details when supported, falling back to plain text."""
+    extract_fn = getattr(engine, "extract_details", None)
+    if callable(extract_fn):
+        details = extract_fn(image)
+        if isinstance(details, OcrResult):
+            return details
+    text = engine.extract_text(image)
+    return OcrResult(text=text, boxes=[], scores=[], mean_score=0.0)
+
+
 class RapidOcrEngine:
     """CPU OCR using RapidOCR models via ONNX Runtime."""
+
+    name: str = "rapidocr"
 
     def __init__(self, min_score: float = 0.5, *, threads: int = 4) -> None:
         self._min_score = min_score
@@ -44,19 +68,40 @@ class RapidOcrEngine:
             })
         return self._engine
 
-    def extract_text(self, image: np.ndarray) -> str:
+    def extract_details(self, image: np.ndarray) -> OcrResult:
         try:
             result = self._get_engine()(image, text_score=self._min_score)
         except Exception as exc:
             logger.warning("RapidOCR extraction failed: %s", exc)
-            return ""
+            return OcrResult(text="", boxes=[], scores=[], mean_score=0.0)
 
-        lines = (line.strip() for line in result.txts or ())
-        return "\n".join(line for line in lines if line)
+        raw_txts = list(result.txts or ())
+        raw_boxes = list(result.boxes) if result.boxes is not None else []
+        raw_scores = [float(score) for score in (result.scores or ())]
+        lines: list[str] = []
+        boxes: list[Any] = []
+        scores: list[float] = []
+        for idx, raw_line in enumerate(raw_txts):
+            line = str(raw_line).strip()
+            if not line:
+                continue
+            lines.append(line)
+            if idx < len(raw_boxes):
+                boxes.append(raw_boxes[idx])
+            if idx < len(raw_scores):
+                scores.append(raw_scores[idx])
+        text = "\n".join(lines)
+        mean_score = float(sum(scores) / len(scores)) if scores else 0.0
+        return OcrResult(text=text, boxes=boxes, scores=scores, mean_score=mean_score)
+
+    def extract_text(self, image: np.ndarray) -> str:
+        return self.extract_details(image).text
 
 
 class TesseractOcrEngine:
     """Local OCR using Tesseract and OpenCV preprocessing."""
+
+    name: str = "tesseract"
 
     def __init__(self, lang: str = "eng", psm: int = 6) -> None:
         self._lang = lang
@@ -67,26 +112,37 @@ class TesseractOcrEngine:
         return shutil.which("tesseract") is not None
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
-        """Prepare BGR image for cleaner OCR extraction."""
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        """Prepare BGR/grayscale image for Tesseract without destructive global thresholding."""
+        gray = (
+            cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            if image.ndim == 3
+            else image.copy()
+        )
+        # Tesseract expects dark text on a light background; invert dark-mode UIs.
+        if float(np.median(gray)) < 127.0:
+            gray = cv2.bitwise_not(gray)
         h, w = gray.shape[:2]
-        if w < 800:
-            scale = 2.0
+        if w < 1000:
+            scale = 2.0 if w < 800 else min(2.0, 1200.0 / float(w))
             gray = cv2.resize(
-                gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_CUBIC
+                gray,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_CUBIC,
             )
-        gray = cv2.GaussianBlur(gray, (3, 3), 0)
-        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        return thresh
+        min_val = int(gray.min())
+        max_val = int(gray.max())
+        if 10 < (max_val - min_val) < 200:
+            gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+        return gray
 
-    def extract_text(self, image: np.ndarray) -> str:
+    def extract_details(self, image: np.ndarray) -> OcrResult:
         if not self.is_available():
             if not self._warned_missing:
                 logger.warning(
                     "Tesseract binary not found on PATH; OCR returning empty text."
                 )
                 self._warned_missing = True
-            return ""
+            return OcrResult(text="", boxes=[], scores=[], mean_score=0.0)
 
         processed = self.preprocess(image)
         height, width = processed.shape
@@ -97,10 +153,14 @@ class TesseractOcrEngine:
                 ["tesseract", "stdin", "stdout", "-l", self._lang, "--psm", str(self._psm)],
                 input=image_bytes, capture_output=True, timeout=3, check=True,
             )
-            return result.stdout.decode("utf-8", errors="replace").strip()
+            text = result.stdout.decode("utf-8", errors="replace").strip()
+            return OcrResult(text=text, boxes=[], scores=[], mean_score=0.0)
         except (OSError, subprocess.SubprocessError) as exc:
             logger.warning("Tesseract extraction failed: %s", type(exc).__name__)
-            return ""
+            return OcrResult(text="", boxes=[], scores=[], mean_score=0.0)
+
+    def extract_text(self, image: np.ndarray) -> str:
+        return self.extract_details(image).text
 
 
 def create_ocr_engine(backend: str = "rapidocr", *, threads: int = 4) -> OcrEngine:

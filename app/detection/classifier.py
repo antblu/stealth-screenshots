@@ -6,12 +6,51 @@ import re
 from dataclasses import dataclass, field
 
 _PROMPT_RE = re.compile(
-    r"^(?:\d+[.)]\s*)?(?:what|which|who|whom|whose|when|where|why|how|"
+    r"^(?:\d+[.)]\s*)?(?:(?:please|kindly)\s+)?(?:what|which|who|whom|whose|when|where|why|how|"
     r"calculate|compute|determine|find|solve|evaluate|simplify|"
-    r"identify|select|choose|state|define|compare|explain|"
-    r"match|complete|fill|enter|write|drag|rank|order|give|name|describe|"
-    r"convert|round|show|prove|list|provide|estimate|rewrite|"
+    r"identify|indicate|define|compare|explain|"
+    r"match|drag|rank|order|describe|"
+    r"convert|round|prove|estimate|rewrite|"
+    r"specify|deduce|infer|justify|substantiate|reconcile|distinguish\s+between|account\s+for|"
+    r"cite\s+evidence|quote\s+(?:a|one)\s+detail|locate\s+the\s+line|underline\s+the\s+phrase|"
+    r"(?:click|tap|point)\s+(?:(?:on|to)\s+)?(?:each|every|all|the)\s+"
+    r"(?:objects?|parts?|regions?|features?|areas?|points?|locations?|numbers?|images?|cells?|statements?)|"
+    r"(?:mark|check|highlight|circle|pick|move|drop|place|sort|arrange|pair|connect|assign|reorder)\s+"
+    r"(?:each|every|all|one|two|three|four|the|a)\s+\w+|"
+    r"(?:plot|draw|sketch|label|annotate|shade|trace|construct|extend|supply|insert|finish|replace)\s+"
+    r"(?:each|every|all|the|a|an|your)\s+\w+|"
+    r"rule\s+out\s+the\s+choices|assess\s+the\s+extent|defend\s+your\s+interpretation|"
+    r"formulate\s+a\s+claim|make\s+a\s+prediction|"
+    r"you\s+(?:are\s+asked\s+to|are\s+to)\s+(?:determine|decide|identify|indicate)|"
+    r"your\s+task\s+is\s+to|can\s+you\s+identify|would\s+you\s+expect|"
+    r"use\s+(?:a\s+detail\s+from|the\s+illustration\s+to)|"
+    r"(?:using|based\s+on|from|refer\s+to|with\s+reference\s+to|in)\s+"
+    r"(?:the|this)\s+(?:graph|map|data|table|excerpt|figure|diagram|passage)\b[^\n.;?]{0,80}"
+    r"\b(?:estimate|infer|deduce|determine|assess|identify|decide|calculate)|"
+    r"the\s+(?:best\s+explanation\s+for|most\s+likely\s+cause|evidence\s+most\s+strongly\s+supports|"
+    r"value\s+that\s+makes|figure\s+that\s+completes|next\s+step\s+in)|"
+    r"a\s+valid\s+counterexample\s+would\s+be|all\s+of\s+the\s+following\s+are\s+true\s+except|"
     r"true\s+or\s+false)\b",
+    re.IGNORECASE,
+)
+_GENERIC_DIRECTIVE_RE = re.compile(
+    r"^(?:\d+[.)]\s*)?(?:(?:please|kindly)\s+)?(?:select|choose|enter|write|fill|complete|give|name|show|list|provide|state)\b",
+    re.IGNORECASE,
+)
+_ASSESSMENT_NOUN_RE = re.compile(
+    r"\b(?:answer|value|equation|expression|function|graph|diagram|table|chart|figure|circuit|"
+    r"statement|passage|excerpt|object|mass|force|velocity|angle|area|volume|slope|ratio|"
+    r"fraction|percent|number|following|correct|best|missing|greatest|least|each|every|all|work)\b",
+    re.IGNORECASE,
+)
+_CONTEXT_RE = re.compile(
+    r"^(?:according\s+to\s+the\s+passage|suppose\s+that|consider\s+the\s+case\s+where|"
+    r"imagine\s+you\s+are|assume\s+for\s+this\s+item\s+that|under\s+these\s+conditions|"
+    r"given\s+the\s+information\s+below|if\s+the\s+setup\s+were\s+changed|"
+    r"you\s+may\s+select\s+up\s+to|respond\s+in\s+a\s+single\s+sentence|"
+    r"use\s+only\s+words\s+from\s+the\s+passage|give\s+your\s+answer\s+to\s+the\s+nearest|"
+    r"answer\s+in\s+the\s+space\s+provided|show\s+how\s+you\s+arrived\s+at\s+your\s+answer|"
+    r"choose\s+a\s+response\s+for\s+each\s+statement)\b",
     re.IGNORECASE,
 )
 _MCQ_OPTION_RE = re.compile(
@@ -22,12 +61,62 @@ _QUESTION_LABEL_RE = re.compile(
     r"^(?:question|problem|q)\s*#?\s*(\d{1,4})(?:\s*(?:/|of)\s*\d{1,4})?\b[\s.:)–—-]*",
     re.IGNORECASE,
 )
-_BLANK_RE = re.compile(r"_{2,}")
+_UNNUMBERED_LABEL_RE = re.compile(
+    r"^(?:question|problem|q)\s*[:.]\s*",
+    re.IGNORECASE,
+)
+_BLANK_RE = re.compile(
+    r"(?:[A-Za-z0-9:)=\]]+\s+(?:_{2,}|_[-_]{2,})|(?:_{2,}|_[-_]{2,})\s+[A-Za-z0-9]+)"
+)
+_STANDALONE_BLANK_LINE_RE = re.compile(r"^(?:_{2,}|_[-_]{2,}|[-_]{4,})$")
+_TF_SINGLE_RE = re.compile(r"^(?:[○◯◉●✓✔•*]?\s*(?:[A-B][.)]\s*)?(true|false))\s*$", re.IGNORECASE)
+_TF_COMBINED_RE = re.compile(r"^(?:true\s*/\s*false|true\s+false)\s*$", re.IGNORECASE)
+_FEEDBACK_RE = re.compile(
+    r"(?:^\s*(?:incorrect|correct)\s*(?:[!.:—-]|$)"
+    r"|^\s*(?:explanation|feedback)\s*[:—-]"
+    r"|\b(?:your|correct|selected)\s+answers?\s*:)",
+    re.IGNORECASE,
+)
+_PRIOR_ANSWER_FEEDBACK_RE = re.compile(
+    r"\b(?:your|correct|selected)\s+answers?\s*:",
+    re.IGNORECASE,
+)
+_NUMBERED_PROMPT_BOUNDARY_RE = re.compile(r"^\d+[.)]\s+\S+")
+_UI_MENU_HEADER_RE = re.compile(
+    r"^(?:settings|menu|main\s+menu|navigation|options|preferences|tabs)\s*:?\s*$",
+    re.IGNORECASE,
+)
 _EQUATION_PROMPT_RE = re.compile(r"(?:=\s*\?|\bsolve\s+for\s+[a-zA-Z]\b)", re.IGNORECASE)
+_VISUAL_CUE_RE = re.compile(
+    r"\b(?:graphs?|charts?|figures?|diagrams?|plots?|tables?|shaded|shown|"
+    r"curves?|circuits?|axis|axes|maps?|images?|below|above|exhibits?)\b",
+    re.IGNORECASE,
+)
+_COMPLEX_MATH_OR_CODE_RE = re.compile(
+    r"(?:"
+    r"[=^<>±×÷√∑∫πθ≤≥≠∞{}\[\];]"
+    r"|=>|->|==|!=|<=|>=|//|/\*"
+    r"|\b(?:def|class|import|return|for|while|print|printf|console|SELECT|FROM|WHERE)\b(?:\s*\(|\s+[a-zA-Z_])"
+    r"|\b[a-zA-Z_]\w*\("
+    r"|\d+\s*[+\-*/]\s*\d+"
+    r"|[a-zA-Z0-9)]\s+[+\-*/]\s+[a-zA-Z0-9(]"
+    r"|\\(?:frac|sqrt|sum|int)\b"
+    r")"
+)
 _UI_LINE_RE = re.compile(
     r"(?:(?:time remaining|time left|remaining time|timer)[: ]+)?\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]m)?"
-    r"|(?:loading(?: (?:the )?(?:next )?question(?:s| \d+)?)?|please wait|next|previous|back|submit|flag question|save and next|"
-    r"select an? (?:answer|option)|choose an? (?:answer|option))[ .:>]*",
+    r"|(?:loading(?:\s+(?:the\s+)?(?:next\s+)?questions?(?:\s+\d+(?:\s*(?:of|/)\s*\d+)?)?)?|please wait|next|previous|back|submit|submitting|saving(?:\s+progress)?|flag question|save and next|save\s*(?:&|and)\s*(?:exit|continue)|"
+    r"(?:please\s+)?(?:select|choose) an? (?:answer|option|choice|item|file|language))[ .:>…]*",
+    re.IGNORECASE,
+)
+_UI_BANNER_RE = re.compile(
+    r"^\s*(?:"
+    r"loading\s+(?:the\s+)?(?:next\s+)?questions?\b"
+    r"|submitting\s+(?:your\s+)?(?:answers?|exam|quiz|test)\b"
+    r"|are\s+you\s+sure\b[^.\n]{0,80}\??"
+    r"|save\s*(?:&|and)\s*(?:exit|continue|close)\b"
+    r"|return\s+to\s+(?:dashboard|home|course)\b"
+    r")",
     re.IGNORECASE,
 )
 _INLINE_TIMER_RE = re.compile(
@@ -51,20 +140,80 @@ class QuestionClassification:
 
 
 def content_lines(text: str) -> list[str]:
-    """Drop stand-alone navigation controls and countdowns from OCR text."""
+    """Drop stand-alone navigation controls, UI banners, and countdowns from OCR text."""
     lines: list[str] = []
     for raw in text.splitlines():
         line = _INLINE_TIMER_RE.sub("", raw.strip()).strip()
-        if line and not _UI_LINE_RE.fullmatch(line):
+        if line and not _UI_LINE_RE.fullmatch(line) and not _UI_BANNER_RE.search(line):
             lines.append(line)
     return lines
+
+
+def _scope_prior_feedback(lines: list[str]) -> tuple[list[str], bool]:
+    """Strip a prior-question feedback block when a distinct ungraded question follows it.
+
+    Returns ``(effective_lines, is_pure_feedback_screen)``.
+    """
+    feedback_indices = [idx for idx, line in enumerate(lines) if _FEEDBACK_RE.search(line)]
+    if not feedback_indices:
+        return lines, False
+
+    first_fb = feedback_indices[0]
+    last_fb = feedback_indices[-1]
+    split_idx: int | None = None
+    for idx in range(last_fb + 1, len(lines)):
+        candidate = lines[idx]
+        if (
+            _QUESTION_LABEL_RE.match(candidate)
+            or _UNNUMBERED_LABEL_RE.match(candidate)
+            or (_NUMBERED_PROMPT_BOUNDARY_RE.match(candidate) and _PROMPT_RE.match(candidate))
+        ):
+            split_idx = idx
+            break
+
+    if split_idx is None:
+        return [], True
+
+    prefix = [
+        line
+        for line in lines[:split_idx]
+        if "|" not in line and not _UI_MENU_HEADER_RE.match(line)
+    ]
+    suffix = lines[split_idx:]
+    non_chrome_before_fb = [
+        line
+        for line in lines[:first_fb]
+        if "|" not in line and not _UI_MENU_HEADER_RE.match(line)
+    ]
+    has_text_before_feedback = bool(non_chrome_before_fb)
+    has_multi_line_or_answer_feedback = len(prefix) >= 2 or any(
+        _PRIOR_ANSWER_FEEDBACK_RE.search(line) for line in prefix
+    )
+    suffix_text = "\n".join(suffix)
+    suffix_tf = {m.group(1).lower() for line in suffix if (m := _TF_SINGLE_RE.match(line))}
+    suffix_has_interactive_options = (
+        len(_MCQ_OPTION_RE.findall(suffix_text)) >= 2
+        or ("true" in suffix_tf and "false" in suffix_tf)
+        or bool(_BLANK_RE.search(suffix_text))
+    )
+    if not (
+        has_text_before_feedback
+        or has_multi_line_or_answer_feedback
+        or suffix_has_interactive_options
+    ):
+        return [], True
+
+    return suffix, False
 
 
 def classify_question(
     text: str,
     *,
-    min_confidence: float = 0.4,
+    min_confidence: float = 0.6,
     min_length: int = 8,
+    skip_feedback_screens: bool = True,
+    has_visual_figure: bool = False,
+    visual_figure_confidence_boost: float = 0.25,
 ) -> QuestionClassification:
     """Classify whether extracted text represents an educational question."""
     lines = content_lines(text)
@@ -74,55 +223,191 @@ def classify_question(
             is_question=False, confidence=0.0, reasons=["text_too_short"]
         )
 
+    if skip_feedback_screens:
+        scoped_lines, pure_feedback = _scope_prior_feedback(lines)
+        if pure_feedback:
+            return QuestionClassification(
+                is_question=False, confidence=0.0, reasons=["feedback_screen"]
+            )
+        lines = scoped_lines
+        cleaned = "\n".join(lines)
+        if len(cleaned) < min_length:
+            return QuestionClassification(
+                is_question=False, confidence=0.0, reasons=["text_too_short"]
+            )
+
     score = 0.0
     reasons: list[str] = []
 
     number = None
-    body = []
+    body: list[str] = []
+    tf_tokens: list[str] = []
     for line in lines:
         if label := _QUESTION_LABEL_RE.match(line):
             number = number or str(int(label[1]))
             line = line[label.end():]
-        if line and not _UI_LINE_RE.fullmatch(line) and not _MCQ_OPTION_RE.match(line):
+        elif unnumbered := _UNNUMBERED_LABEL_RE.match(line):
+            line = line[unnumbered.end():]
+        if not line or _UI_LINE_RE.fullmatch(line) or _UI_BANNER_RE.search(line):
+            continue
+        if tf_match := _TF_SINGLE_RE.match(line):
+            tf_tokens.append(tf_match.group(1).lower())
+            continue
+        if _TF_COMBINED_RE.match(line):
+            tf_tokens.extend(["true", "false"])
+            continue
+        if not _MCQ_OPTION_RE.match(line):
             choice = _MCQ_OPTION_RE.search(line)
             body.append(line[:choice.start()].rstrip() if choice else line)
 
-    prompt = next((line for line in body if "?" in line or _PROMPT_RE.match(line)), "")
+    has_tf_pair = "true" in tf_tokens and "false" in tf_tokens
+
+    prompt = ""
+    directive = ""
+    weak_directive = ""
+    context = False
+    for index, line in enumerate(body):
+        if not prompt and "?" in line:
+            prompt = line
+        window = " ".join(body[index:index + 2])
+        if _CONTEXT_RE.match(window):
+            context = True
+            _, _, task = line.partition(",")
+            task_text = task.lstrip()
+            if _PROMPT_RE.match(task_text) or (
+                _GENERIC_DIRECTIVE_RE.match(task_text)
+                and _ASSESSMENT_NOUN_RE.search(task_text)
+            ):
+                directive = line
+        elif _PROMPT_RE.match(window):
+            matched = line if _PROMPT_RE.match(line) else window
+            if len(matched.split()) >= 2:
+                directive = matched
+        elif _GENERIC_DIRECTIVE_RE.match(window):
+            matched = line if _GENERIC_DIRECTIVE_RE.match(line) else window
+            if len(matched.split()) >= 5 and _ASSESSMENT_NOUN_RE.search(matched):
+                directive = matched
+            elif not weak_directive:
+                weak_directive = matched
+        if directive:
+            prompt = prompt or directive
+            break
     stem = "\n".join(body)
     if prompt:
         reasons.append("readable_prompt")
     if "?" in stem:
-        score += 0.45
+        score += 0.35
         reasons.append("question_mark")
 
-    if any(_PROMPT_RE.match(line) for line in body):
-        score += 0.50
+    if directive:
+        score += 0.60
         reasons.append("interrogative_or_directive")
+    elif weak_directive:
+        score += 0.30
+        reasons.append("generic_directive")
+    elif context:
+        score += 0.20
+        reasons.append("assessment_context")
 
     mcq_matches = _MCQ_OPTION_RE.findall(cleaned)
-    choice_count = len(mcq_matches)
-    if choice_count >= 2:
-        score += 0.45 if any(len(line) >= min_length for line in body) else 0.20
+    choice_count = len(mcq_matches) + (2 if has_tf_pair else 0)
+    non_menu_body = [line for line in body if not _UI_MENU_HEADER_RE.match(line)]
+    if len(mcq_matches) >= 2:
+        has_completion_or_substantive_stem = any(
+            ("|" not in line)
+            and (
+                line.rstrip().endswith(":")
+                or (
+                    line.rstrip().endswith((".", "..."))
+                    and len(line) >= 15
+                    and len(line.split()) >= 3
+                )
+            )
+            for line in non_menu_body
+        )
+        if len(mcq_matches) >= 3 and has_completion_or_substantive_stem:
+            score += 0.60
+        elif any(len(line) >= min_length for line in non_menu_body):
+            score += 0.35
+        else:
+            score += 0.20
         reasons.append("multiple_choice_options")
 
+    if has_tf_pair and any(len(line) >= 20 and len(line.split()) >= 4 for line in non_menu_body):
+        score += 0.60
+        reasons.append("true_false_options")
+
     if number is not None and (any(len(line) >= min_length for line in body) or choice_count >= 2):
-        score += 0.45
+        has_substantive_stem = any(
+            len(line) >= 20 and len(line.split()) >= 4 for line in body
+        )
+        score += 0.60 if (has_substantive_stem or choice_count >= 2) else 0.35
         reasons.append("question_label")
 
-    if _BLANK_RE.search(stem):
-        score += 0.45
+    adjacent_blank = any(
+        _STANDALONE_BLANK_LINE_RE.match(body[i + 1])
+        and (
+            body[i].rstrip().endswith((":", "="))
+            or (len(body[i]) >= 15 and len(body[i].split()) >= 3)
+        )
+        for i in range(len(body) - 1)
+    )
+    if _BLANK_RE.search(stem) or adjacent_blank:
+        score += 0.60 if len(cleaned) >= 15 else 0.30
         reasons.append("fill_in_blank")
 
     if _EQUATION_PROMPT_RE.search(stem):
-        score += 0.45
+        score += 0.60
         reasons.append("equation_prompt")
 
+    has_menu_header = any(_UI_MENU_HEADER_RE.match(line) for line in body)
+    if (
+        has_visual_figure
+        and visual_figure_confidence_boost > 0.0
+        and bool(stem)
+        and not has_menu_header
+        and (
+            number is not None
+            or choice_count >= 2
+            or bool(directive)
+            or bool(weak_directive)
+            or "?" in stem
+            or "fill_in_blank" in reasons
+            or "equation_prompt" in reasons
+        )
+    ):
+        score += visual_figure_confidence_boost
+        reasons.append("visual_figure")
+
     confidence = min(1.0, round(score, 3))
+    is_question = bool(stem) and confidence >= min_confidence
+    if has_menu_header and not is_question:
+        reasons.append("ui_menu")
     return QuestionClassification(
-        is_question=bool(stem) and confidence >= min_confidence,
+        is_question=is_question,
         confidence=confidence,
         reasons=reasons,
         number=number,
-        prompt=prompt or next((line for line in body if len(line) >= min_length), ""),
+        prompt=prompt or weak_directive or next((line for line in body if len(line) >= min_length), ""),
         choice_count=choice_count,
     )
+
+
+def is_safe_text_only_question(
+    text: str,
+    *,
+    has_visual_figure: bool,
+    ocr_mean_score: float,
+    min_ocr_score: float = 0.90,
+) -> bool:
+    """Return True only when a question is strictly safe to answer without its image."""
+    if has_visual_figure or ocr_mean_score < min_ocr_score:
+        return False
+    cleaned = "\n".join(content_lines(text)).strip()
+    if len(cleaned) < 8:
+        return False
+    if _VISUAL_CUE_RE.search(cleaned):
+        return False
+    if _COMPLEX_MATH_OR_CODE_RE.search(cleaned):
+        return False
+    return True

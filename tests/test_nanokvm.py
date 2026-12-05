@@ -56,6 +56,11 @@ async def test_nanokvm_sends_only_stable_new_questions(monkeypatch, tmp_path, lo
     assert config.llm.model == "default"
     assert config.llm.resolve_system_prompt() == "Answer briefly."
     assert config.detection.crop is None
+    config.detection.stability_frames = 2
+    config.detection.settle_seconds = 0.0
+    config.detection.upload_crop = None
+    config.detection.visual_change_phash_threshold = 64
+    config.llm.text_only_fast_path = False
 
     q1_text = ["Question 1: What is the capital of France?", "A) Berlin", "B) Paris"]
     blank = make_question_jpeg(["Welcome to Chapter 3."])

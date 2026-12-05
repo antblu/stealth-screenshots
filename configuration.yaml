@@ -10,18 +10,59 @@ source:
 detection:
   visual_change_detection: true
   ocr_enabled: true
-  ocr_backend: hybrid
+  ocr_backend: rapidocr
+  crop_before_ocr: true
+  visual_figure_confidence_boost: 0.25
   stability_check: true
+  stability_frames: 4
+  settle_seconds: 1.0
+  adaptive_settle: true
+  fast_settle_seconds: 0.45
+  fast_settle_frames: 2
+  scroll_motion_frames: 3
+  retrigger_cooldown_seconds: 1.0
+  text_detail_tile_pixels: 16
+  text_detail_min_tiles: 3
+  hot_tile_masking: true
+  hot_tile_trigger_count: 3
+  hot_tile_window_seconds: 10.0
+  hot_tile_max_changed_fraction: 0.005
+  hot_tile_max_tiles_per_frame: 3
+  hot_tile_reset_changed_fraction: 0.02
   deduplication: true
+  dedup_window_size: 50
+  phash_threshold: 4
+  visual_change_phash_threshold: 10
+  text_similarity_threshold: 92.0
+  min_question_confidence: 0.6
+  skip_feedback_screens: true
+  scroll_continuation_enabled: true
+  scroll_continuation_window_seconds: 15.0
+  near_miss_buffer_size: 30
+  # Normalized [x1, y1, x2, y2] rectangles (0.0..1.0) ignored during change/hash/crop checks:
+  ignore_regions:
+    - [0.0, 0.0, 1.0, 0.08]   # Browser tabs / address bar
+    - [0.0, 0.95, 1.0, 1.0]   # OS taskbar / footer
+  upload_crop:
+    mode: content
+    padding: 0.04
+    max_dimension: 1280
+    format: jpeg
+    jpeg_quality: 75
+    jpeg_optimize: true
+    fallback_to_wider: true
+    respect_ignore_regions: false
+    auto_strip_chrome: true
 
 llm:
   endpoint: "${LLM_ENDPOINT}"
   api_key: "${LLM_API_KEY}"
   model: "${LLM_MODEL}"
   system_prompt_file: "./system_prompt.txt"
-  nanokvm_system_prompt_file: "./nanokvm_system_prompt.txt"
   temperature: 0
-  stream: false
+  stream: true
+  text_only_fast_path: true
+  text_only_min_ocr_score: 0.90
   timeout: 60
 
 server:

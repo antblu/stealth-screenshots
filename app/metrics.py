@@ -35,6 +35,7 @@ class MetricsRegistry:
         self._ocr_fallbacks: int = 0
         self.questions_detected: int = 0
         self.duplicates_skipped: int = 0
+        self.cached_replays: int = 0
         self.submission_queue_dropped: int = 0
         self.submissions_superseded: int = 0
         self.questions_never_reached_endpoint: int = 0
@@ -100,6 +101,7 @@ class MetricsRegistry:
                 "ocr_fallbacks": self._ocr_fallbacks,
                 "questions_detected": self.questions_detected,
                 "duplicates_skipped": self.duplicates_skipped,
+                "cached_replays": self.cached_replays,
                 "submission_queue_dropped": self.submission_queue_dropped,
                 "submissions_superseded": self.submissions_superseded,
                 "questions_never_reached_endpoint": self.questions_never_reached_endpoint,

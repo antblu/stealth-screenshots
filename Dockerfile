@@ -13,7 +13,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY app ./app
-COPY configuration.yaml system_prompt.txt nanokvm_system_prompt.txt ./
+COPY configuration.yaml system_prompt.txt ./
 
 RUN pip install --no-cache-dir . && rm -rf build *.egg-info
 

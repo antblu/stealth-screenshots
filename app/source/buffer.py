@@ -31,6 +31,7 @@ class BoundedFrameBuffer:
         self._queue: asyncio.Queue[FrameEnvelope] = asyncio.Queue(maxsize=max_size)
         self._next_id: int = 1
         self.dropped_count: int = 0
+        self._latest: FrameEnvelope | None = None
 
     def push_nowait(self, jpeg_bytes: bytes, *, arrived_mono: float | None = None) -> FrameEnvelope:
         """Enqueue a JPEG frame, dropping the oldest frame if at capacity."""
@@ -41,6 +42,7 @@ class BoundedFrameBuffer:
             arrived_mono=time.perf_counter() if arrived_mono is None else arrived_mono,
         )
         self._next_id += 1
+        self._latest = envelope
 
         if self._queue.full():
             try:
@@ -55,6 +57,10 @@ class BoundedFrameBuffer:
     async def get(self) -> FrameEnvelope:
         """Wait for and return the next FrameEnvelope."""
         return await self._queue.get()
+
+    def latest(self) -> FrameEnvelope | None:
+        """Return the most recently pushed FrameEnvelope, if any."""
+        return self._latest
 
     def qsize(self) -> int:
         return self._queue.qsize()

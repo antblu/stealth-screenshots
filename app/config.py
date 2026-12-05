@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 _DURATION_PATTERN = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|µs|μs|ms|s|m|h)")
@@ -124,14 +124,25 @@ class UploadCropConfig(BaseModel):
     top: float = Field(default=0.0, ge=0.0, lt=1.0)
     right: float = Field(default=1.0, gt=0.0, le=1.0)
     bottom: float = Field(default=1.0, gt=0.0, le=1.0)
-    padding: float = Field(default=0.02, ge=0.0, le=0.25)
-    max_dim: int | None = Field(default=1024, ge=128, le=4096)
+    padding: float = Field(default=0.04, ge=0.0, le=0.25)
+    max_dim: int | None = Field(
+        default=1280,
+        ge=128,
+        le=4096,
+        validation_alias=AliasChoices("max_dim", "max_dimension"),
+    )
     format: Literal["jpeg", "png"] = "jpeg"
     jpeg_quality: int = Field(default=75, ge=10, le=100)
     jpeg_optimize: bool = True
     fallback_to_wider: bool = True
-    min_content_area_ratio: float = Field(default=0.015, gt=0.0, le=1.0)
+    respect_ignore_regions: bool = False
+    auto_strip_chrome: bool = True
+    min_content_area_ratio: float = Field(default=0.005, gt=0.0, le=1.0)
     max_content_area_ratio: float = Field(default=0.92, gt=0.0, le=1.0)
+
+    @property
+    def max_dimension(self) -> int | None:
+        return self.max_dim
 
     @model_validator(mode="after")
     def validate_bounds(self) -> UploadCropConfig:
@@ -147,17 +158,55 @@ class DetectionConfig(BaseModel):
     ocr_enabled: bool = True
     ocr_backend: Literal["hybrid", "rapidocr", "tesseract"] = "hybrid"
     ocr_threads: int = Field(default=4, ge=1, le=64)
+    crop_before_ocr: bool = True
+    visual_figure_confidence_boost: float = Field(default=0.25, ge=0.0, le=1.0)
     stability_check: bool = True
     deduplication: bool = True
     phash_threshold: int = Field(default=4, ge=0, le=64)
+    visual_change_phash_threshold: int = Field(default=10, ge=0, le=64)
     ssim_threshold: float = Field(default=0.985, ge=0.0, le=1.0)
-    stability_frames: int = Field(default=2, ge=1, le=20)
+    stability_frames: int = Field(default=4, ge=1, le=20)
+    settle_seconds: float = Field(default=1.0, ge=0.0, le=30.0)
+    adaptive_settle: bool = True
+    fast_settle_seconds: float = Field(default=0.45, ge=0.0, le=30.0)
+    fast_settle_frames: int = Field(default=2, ge=1, le=20)
+    scroll_motion_frames: int = Field(default=3, ge=1, le=20)
+    retrigger_cooldown_seconds: float = Field(default=1.0, ge=0.0, le=60.0)
+    text_detail_tile_pixels: int = Field(default=16, ge=1, le=1024)
+    text_detail_min_tiles: int = Field(default=3, ge=1, le=256)
+    hot_tile_masking: bool = True
+    hot_tile_trigger_count: int = Field(default=3, ge=1, le=100)
+    hot_tile_window_seconds: float = Field(default=10.0, gt=0.0, le=300.0)
+    hot_tile_max_changed_fraction: float = Field(default=0.005, gt=0.0, le=1.0)
+    hot_tile_max_tiles_per_frame: int = Field(default=3, ge=1, le=256)
+    hot_tile_reset_changed_fraction: float = Field(default=0.02, gt=0.0, le=1.0)
     text_similarity_threshold: float = Field(default=92.0, ge=0.0, le=100.0)
     dedup_window_size: int = Field(default=50, ge=1, le=1000)
-    min_question_confidence: float = Field(default=0.4, ge=0.0, le=1.0)
+    min_question_confidence: float = Field(default=0.6, ge=0.0, le=1.0)
     min_text_length: int = Field(default=8, ge=1)
+    skip_feedback_screens: bool = True
+    scroll_continuation_enabled: bool = True
+    scroll_continuation_window_seconds: float = Field(default=15.0, gt=0.0, le=300.0)
+    near_miss_buffer_size: int = Field(default=30, ge=0, le=500)
+    near_miss_dir: str | None = None
+    ignore_regions: list[tuple[float, float, float, float]] = Field(default_factory=list)
     crop: CropConfig | None = None
     upload_crop: UploadCropConfig | None = None
+
+    @field_validator("ignore_regions")
+    @classmethod
+    def validate_ignore_regions(
+        cls, regions: list[tuple[float, float, float, float]]
+    ) -> list[tuple[float, float, float, float]]:
+        for idx, rect in enumerate(regions):
+            if len(rect) != 4:
+                raise ValueError(f"ignore_regions[{idx}] must have 4 coordinates [x1, y1, x2, y2]")
+            x1, y1, x2, y2 = rect
+            if not (0.0 <= x1 < x2 <= 1.0) or not (0.0 <= y1 < y2 <= 1.0):
+                raise ValueError(
+                    f"ignore_regions[{idx}] must satisfy 0.0 <= x1 < x2 <= 1.0 and 0.0 <= y1 < y2 <= 1.0"
+                )
+        return regions
 
 
 class LLMConfig(BaseModel):
@@ -166,9 +215,17 @@ class LLMConfig(BaseModel):
     model: str
     system_prompt: str | None = None
     system_prompt_file: str | None = "./system_prompt.txt"
+    system_prompt_append: str | None = None
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int | None = Field(default=None, ge=1)
-    stream: bool = False
+    stream: bool = True
+    text_only_fast_path: bool = True
+    text_only_min_ocr_score: float = Field(default=0.90, ge=0.0, le=1.0)
+    fast_model: str | None = None
+    fallback_model: str | None = None
+    fallback_timeout_seconds: float | None = Field(default=None, gt=0.0)
+    image_detail: Literal["auto", "low", "high"] | None = None
+    prompt_cache_key: str | None = None
     timeout: float = Field(default=60.0, gt=0)
     max_retries: int = Field(default=0, ge=0, le=10)
     retry_backoff_base: float = Field(default=1.0, gt=0)
@@ -192,20 +249,27 @@ class LLMConfig(BaseModel):
         return v
 
     def resolve_system_prompt(self, base_dir: Path | None = None) -> str:
-        """Return inline system_prompt or load it from system_prompt_file."""
+        """Return inline system_prompt or load it from system_prompt_file, with optional append."""
+        base_prompt: str | None = None
         if self.system_prompt is not None and self.system_prompt.strip():
-            return self.system_prompt.strip()
-        if self.system_prompt_file:
+            base_prompt = self.system_prompt.strip()
+        elif self.system_prompt_file:
             prompt_path = Path(self.system_prompt_file)
             if not prompt_path.is_absolute() and base_dir is not None:
                 prompt_path = base_dir / prompt_path
             if prompt_path.is_file():
                 content = prompt_path.read_text(encoding="utf-8").strip()
                 if content:
-                    return content
-                raise ValueError(f"System prompt file is empty: {prompt_path}")
-            raise ValueError(f"System prompt file not found: {prompt_path}")
-        raise ValueError("Either llm.system_prompt or llm.system_prompt_file must be configured")
+                    base_prompt = content
+                else:
+                    raise ValueError(f"System prompt file is empty: {prompt_path}")
+            else:
+                raise ValueError(f"System prompt file not found: {prompt_path}")
+        if base_prompt is None:
+            raise ValueError("Either llm.system_prompt or llm.system_prompt_file must be configured")
+        if self.system_prompt_append is not None and self.system_prompt_append.strip():
+            return f"{base_prompt}\n\n{self.system_prompt_append.strip()}"
+        return base_prompt
 
 
 class ServerConfig(BaseModel):
@@ -268,12 +332,12 @@ def load_config(
         llm["endpoint"] = endpoint
     if nano_url and not llm.get("model"):
         llm["model"] = "default"
-    if nano_url and (prompt_file := llm.get("nanokvm_system_prompt_file")):
-        llm["system_prompt_file"] = prompt_file
     if os.getenv("LLM_API_KEY_FILE"):
         llm["api_key"] = SecretStr(_read_env_secret("LLM_API_KEY") or "")
     if prompt := os.getenv("LLM_SYSTEM_PROMPT"):
         llm["system_prompt"] = prompt
+    if prompt_append := os.getenv("LLM_SYSTEM_PROMPT_APPEND"):
+        llm["system_prompt_append"] = prompt_append
     config = AppConfig.model_validate(expanded)
     if nano_url:
         llm_url = urlsplit(config.llm.endpoint)
