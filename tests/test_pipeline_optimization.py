@@ -880,6 +880,7 @@ async def test_text_only_fast_path_and_visual_escalation_safety() -> None:
     fig_base = decode_jpeg(make_question_jpeg(["Question 5: Match this item."], bg_color=(195, 195, 195)))
     assert fig_base is not None
     cv2.rectangle(fig_base, (220, 160), (420, 320), (20, 20, 20), 3)
+    cv2.line(fig_base, (220, 320), (420, 160), (20, 20, 20), 2)
     from app.detection.visual import encode_jpeg
 
     fig_jpg = encode_jpeg(fig_base)
@@ -960,5 +961,6 @@ def test_replay_benchmark_cli_smoke(tmp_path, capsys) -> None:
     out = capsys.readouterr().out
     assert "Total frames" in out
     assert "Vision triggers" in out
+    assert "Vision Escalation Reasons" in out
     assert "Text-only triggers" in out
     assert "Estimated token savings" in out

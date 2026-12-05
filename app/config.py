@@ -220,7 +220,7 @@ class LLMConfig(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1)
     stream: bool = True
     text_only_fast_path: bool = True
-    text_only_min_ocr_score: float = Field(default=0.90, ge=0.0, le=1.0)
+    text_only_min_ocr_score: float = Field(default=0.84, ge=0.0, le=1.0)
     fast_model: str | None = None
     fallback_model: str | None = None
     fallback_timeout_seconds: float | None = Field(default=None, gt=0.0)

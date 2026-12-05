@@ -87,20 +87,49 @@ _UI_MENU_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _EQUATION_PROMPT_RE = re.compile(r"(?:=\s*\?|\bsolve\s+for\s+[a-zA-Z]\b)", re.IGNORECASE)
-_VISUAL_CUE_RE = re.compile(
-    r"\b(?:graphs?|charts?|figures?|diagrams?|plots?|tables?|shaded|shown|"
-    r"curves?|circuits?|axis|axes|maps?|images?|below|above|exhibits?)\b",
+_NON_VISUAL_PHRASE_RE = re.compile(
+    r"\b(?:(?:all|none)\s+of\s+the\s+above"
+    r"|(?:options|choices|statements|answers)\s+(?:above|below))\b",
     re.IGNORECASE,
 )
-_COMPLEX_MATH_OR_CODE_RE = re.compile(
+_VISUAL_NOUN_RE = re.compile(
+    r"\b(?:graphs?|charts?|diagrams?|plots?|histograms?|scatterplots?|flowcharts?|"
+    r"exhibits?|shaded|axis|axes|parabolas?|polygons?|triangles?|quadrants?|venn)\b",
+    re.IGNORECASE,
+)
+_VISUAL_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"(?:figure|fig\.?|image|graph|chart|diagram|table|map|circuit|picture|photo|illustration|exhibit)s?"
+    r"\s+(?:(?:is|are)\s+)?(?:above|below|shown|pictured|depicted|illustrated|at\s+(?:the\s+)?(?:left|right)|to\s+the\s+(?:left|right)|here)"
+    r"|(?:in|from|on|refer\s+to|using|based\s+on|see|shown\s+in|depicted\s+in|illustrated\s+in)"
+    r"\s+(?:the|this)\s+(?:figure|fig\.?|table|graph|chart|diagram|exhibit|image|map|circuit|picture|photo|illustration)s?"
+    r"|(?:figure|fig\.?)\s+\d+"
+    r")\b",
+    re.IGNORECASE,
+)
+_NON_ASCII_MATH_RE = re.compile(
+    r"[∫∑√±≤≥≠∞÷×≈πθ∆∂∇∈∉∪∩⊂⊆∀∃]|\\(?:frac|sqrt|sum|int)\b"
+)
+_SYMBOLIC_MATH_RE = re.compile(
     r"(?:"
-    r"[=^<>±×÷√∑∫πθ≤≥≠∞{}\[\];]"
-    r"|=>|->|==|!=|<=|>=|//|/\*"
-    r"|\b(?:def|class|import|return|for|while|print|printf|console|SELECT|FROM|WHERE)\b(?:\s*\(|\s+[a-zA-Z_])"
-    r"|\b[a-zA-Z_]\w*\("
-    r"|\d+\s*[+\-*/]\s*\d+"
-    r"|[a-zA-Z0-9)]\s+[+\-*/]\s+[a-zA-Z0-9(]"
-    r"|\\(?:frac|sqrt|sum|int)\b"
+    r"\w\s*\^\s*[\w({\-]|\^\s*\d+"
+    r"|(?:[a-zA-Z0-9)]\s*[+\-*/^]\s*[a-zA-Z0-9(][^.\n]{0,40}=|=\s*[^.\n]{0,40}[a-zA-Z0-9)]\s*[+\-*/^]\s*[a-zA-Z0-9(])"
+    r"|(?:\b\d+[a-zA-Z]\b[^.\n]{0,30}=|=\s*[^.\n]{0,30}\b\d+[a-zA-Z]\b)"
+    r"|(?<![a-zA-Z_])[a-zA-Z]\s*=\s*-?\d+(?:\.\d+)?\b"
+    r"|(?<![a-zA-Z_])[a-zA-Z]_\d+\b|\b[a-zA-Z]+_\{\w+\}"
+    r")"
+)
+_CODE_LINE_SYNTAX_RE = re.compile(
+    r"(?:"
+    r"[{}]"
+    r"|;\s*$"
+    r"|=>|->|==|!=|//|/\*"
+    r"|\b(?:def|class)\s+[a-zA-Z_]\w*"
+    r"|\b(?:for|while)\s*\("
+    r"|\bfor\s+[a-zA-Z_]\w*\s+in\b"
+    r"|\bprint(?:f|ln)?\s*\("
+    r"|\bconsole\.\w+\s*\("
+    r"|\breturn\s+\S+"
     r")"
 )
 _UI_LINE_RE = re.compile(
@@ -127,6 +156,10 @@ _INLINE_TIMER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_REDACTED_OCR_TERMS_RE = re.compile(
+    r"\b(?:learning\s+career\s+hub|linkedin|pearson|onvue|time\s+remaining|submit)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,10 +172,25 @@ class QuestionClassification:
     choice_count: int = 0
 
 
-def content_lines(text: str) -> list[str]:
-    """Drop stand-alone navigation controls, UI banners, and countdowns from OCR text."""
-    lines: list[str] = []
+def sanitize_ocr_text_for_llm(text: str) -> str:
+    """Omit blocked platform/vendor words and phrases from OCR text."""
+    cleaned_lines: list[str] = []
     for raw in text.splitlines():
+        if _REDACTED_OCR_TERMS_RE.search(raw):
+            line = _REDACTED_OCR_TERMS_RE.sub(" ", raw)
+            line = re.sub(r"[ \t]{2,}", " ", line).strip()
+            line = re.sub(r"^(?:[:|•·\-–—]+\s*)+|(?:\s*[|•·\-–—]+)+$", "", line).strip()
+        else:
+            line = raw.strip()
+        if line:
+            cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def content_lines(text: str) -> list[str]:
+    """Drop stand-alone navigation controls, UI banners, countdowns, and blocked terms from OCR text."""
+    lines: list[str] = []
+    for raw in sanitize_ocr_text_for_llm(text).splitlines():
         line = _INLINE_TIMER_RE.sub("", raw.strip()).strip()
         if line and not _UI_LINE_RE.fullmatch(line) and not _UI_BANNER_RE.search(line):
             lines.append(line)
@@ -393,21 +441,77 @@ def classify_question(
     )
 
 
+def _find_visual_cue(text: str) -> str | None:
+    """Return the matched visual-reference cue, ignoring non-visual boilerplate."""
+    sanitized = _NON_VISUAL_PHRASE_RE.sub(" ", text)
+    if match := _VISUAL_CONTEXT_RE.search(sanitized):
+        return match.group(0)
+    if match := _VISUAL_NOUN_RE.search(sanitized):
+        return match.group(0)
+    return None
+
+
+def _find_math_or_code_reason(cleaned: str, *, raw_text: str = "") -> str | None:
+    """Return a short reason tag if text contains math/code patterns OCR may mangle."""
+    if _NON_ASCII_MATH_RE.search(cleaned):
+        return "non_ascii_symbol"
+    if _SYMBOLIC_MATH_RE.search(cleaned):
+        return "symbolic_math"
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        if any(_CODE_LINE_SYNTAX_RE.search(ln) for ln in lines):
+            return "multiline_code"
+        indented = sum(
+            1 for ln in (raw_text or cleaned).splitlines()
+            if ln.startswith(("  ", "\t")) and ln.strip()
+        )
+        if indented >= 2:
+            return "multiline_code"
+    return None
+
+
+def has_visual_cue(text: str) -> bool:
+    """Return True if text explicitly references a graph, diagram, table, or figure."""
+    return _find_visual_cue(text) is not None
+
+
+def evaluate_text_only_safety(
+    text: str,
+    *,
+    has_visual_figure: bool,
+    ocr_score: float,
+    min_ocr_score: float = 0.84,
+    figure_detail: str = "",
+) -> tuple[bool, str | None]:
+    """Return ``(is_safe, vision_reason)`` for text-only vs vision routing."""
+    if has_visual_figure:
+        detail = f"({figure_detail})" if figure_detail else ""
+        return False, f"has_figure{detail}"
+    if ocr_score < min_ocr_score:
+        return False, f"ocr_score({ocr_score:.2f}<{min_ocr_score:.2f})"
+    cleaned = "\n".join(content_lines(text)).strip()
+    if len(cleaned) < 8:
+        return False, "text_too_short"
+    if visual_match := _find_visual_cue(cleaned):
+        compact = " ".join(visual_match.split())[:40]
+        return False, f"visual_keyword({compact})"
+    if math_code_reason := _find_math_or_code_reason(cleaned, raw_text=text):
+        return False, f"math_code({math_code_reason})"
+    return True, None
+
+
 def is_safe_text_only_question(
     text: str,
     *,
     has_visual_figure: bool,
     ocr_mean_score: float,
-    min_ocr_score: float = 0.90,
+    min_ocr_score: float = 0.84,
 ) -> bool:
     """Return True only when a question is strictly safe to answer without its image."""
-    if has_visual_figure or ocr_mean_score < min_ocr_score:
-        return False
-    cleaned = "\n".join(content_lines(text)).strip()
-    if len(cleaned) < 8:
-        return False
-    if _VISUAL_CUE_RE.search(cleaned):
-        return False
-    if _COMPLEX_MATH_OR_CODE_RE.search(cleaned):
-        return False
-    return True
+    safe, _ = evaluate_text_only_safety(
+        text,
+        has_visual_figure=has_visual_figure,
+        ocr_score=ocr_mean_score,
+        min_ocr_score=min_ocr_score,
+    )
+    return safe

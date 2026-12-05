@@ -20,6 +20,7 @@ class VisualFigureResult:
     has_figure: bool
     figure_area_ratio: float
     max_contour_dims: tuple[int, int]
+    detail: str = ""
 
 
 def decode_jpeg(jpeg_bytes: bytes) -> np.ndarray | None:
@@ -227,6 +228,47 @@ def _estimate_interior_bg_color(
     return np.median(border_pixels, axis=0).astype(np.int16)
 
 
+def _scan_chrome_edge_depth(
+    strip: np.ndarray,
+    diff: np.ndarray,
+    bg_color: np.ndarray | int,
+    *,
+    axis: int,
+    reverse: bool,
+    min_clean_run: int = 4,
+) -> int:
+    """Scan inward from an outer edge and return stripped pixel depth, or 0 if clean."""
+    length = strip.shape[axis]
+    if length <= 0:
+        return 0
+    reduce_axis = 1 - axis
+    line_frac = np.mean(diff > 8, axis=reduce_axis)
+    if strip.ndim == 3:
+        line_med = np.median(strip, axis=reduce_axis).astype(np.int16)
+        line_med_diff = np.max(np.abs(line_med - bg_color), axis=1)
+    else:
+        line_med = np.median(strip, axis=reduce_axis).astype(np.int16)
+        line_med_diff = np.abs(line_med - int(bg_color))
+    is_chrome = (line_frac >= 0.50) | (line_med_diff > 8)
+
+    indices = range(length - 1, -1, -1) if reverse else range(length)
+    clean_run = 0
+    last_chrome_step = -1
+    for step, idx in enumerate(indices):
+        if bool(is_chrome[idx]):
+            last_chrome_step = step
+            clean_run = 0
+        else:
+            clean_run += 1
+            if clean_run >= min_clean_run:
+                break
+
+    if last_chrome_step < 0:
+        return 0
+    # Add 1px on the downsampled mask to prevent INTER_AREA/JPEG border bleed.
+    return min(length, last_chrome_step + 2)
+
+
 def _is_chrome_strip(
     small: np.ndarray,
     region: tuple[float, float, float, float],
@@ -250,9 +292,45 @@ def _is_chrome_strip(
         diff = np.abs(strip.astype(np.int16) - int(bg_color))
         med_diff = int(abs(float(np.median(strip)) - int(bg_color)))
 
-    pixel_frac = float(np.mean(diff > 10))
-    col_frac = float(np.mean(np.mean(diff > 10, axis=0) >= 0.50))
+    pixel_frac = float(np.mean(diff > 8))
+    col_frac = float(np.mean(np.mean(diff > 8, axis=0) >= 0.50))
     return pixel_frac >= 0.50 or col_frac >= 0.75 or med_diff > 8
+
+
+def _detect_chrome_strip_bounds(
+    small: np.ndarray,
+    region: tuple[float, float, float, float],
+    bounds: tuple[int, int, int, int],
+    bg_color: np.ndarray | int,
+) -> tuple[int, int, int, int] | None:
+    """Return exact pixel bounds of detected edge chrome within candidate bounds."""
+    x1, y1, x2, y2 = region
+    if not (x1 <= 0.01 or y1 <= 0.01 or x2 >= 0.99 or y2 >= 0.99):
+        return None
+    px1, py1, px2, py2 = bounds
+    strip = small[py1:py2, px1:px2]
+    if strip.size == 0:
+        return None
+
+    if strip.ndim == 3:
+        diff = np.max(np.abs(strip.astype(np.int16) - bg_color), axis=2)
+    else:
+        diff = np.abs(strip.astype(np.int16) - int(bg_color))
+
+    if x1 <= 0.01 and x2 >= 0.99 and y1 <= 0.01 and y2 < 0.99:
+        depth = _scan_chrome_edge_depth(strip, diff, bg_color, axis=0, reverse=False)
+        return (px1, py1, px2, py1 + depth) if depth > 0 else None
+    if x1 <= 0.01 and x2 >= 0.99 and y2 >= 0.99 and y1 > 0.01:
+        depth = _scan_chrome_edge_depth(strip, diff, bg_color, axis=0, reverse=True)
+        return (px1, py2 - depth, px2, py2) if depth > 0 else None
+    if y1 <= 0.01 and y2 >= 0.99 and x1 <= 0.01 and x2 < 0.99:
+        depth = _scan_chrome_edge_depth(strip, diff, bg_color, axis=1, reverse=False)
+        return (px1, py1, px1 + depth, py2) if depth > 0 else None
+    if y1 <= 0.01 and y2 >= 0.99 and x2 >= 0.99 and x1 > 0.01:
+        depth = _scan_chrome_edge_depth(strip, diff, bg_color, axis=1, reverse=True)
+        return (px2 - depth, py1, px2, py2) if depth > 0 else None
+
+    return bounds if _is_chrome_strip(small, region, bounds, bg_color) else None
 
 
 def detect_content_bounds(
@@ -288,12 +366,36 @@ def detect_content_bounds(
     )
     sh, sw = small.shape[:2]
 
+    left_clamp = 0.0
+    top_clamp = 0.0
+    right_clamp = 1.0
+    bottom_clamp = 1.0
+
+    def _update_edge_clamps(
+        region: tuple[float, float, float, float],
+        px_bounds: tuple[int, int, int, int],
+    ) -> None:
+        nonlocal left_clamp, top_clamp, right_clamp, bottom_clamp
+        rx1, ry1, rx2, ry2 = region
+        sx1, sy1, sx2, sy2 = px_bounds
+        if rx1 <= 0.01 and rx2 >= 0.99:
+            if ry1 <= 0.01 and ry2 < 0.99:
+                top_clamp = max(top_clamp, sy2 / float(sh))
+            elif ry2 >= 0.99 and ry1 > 0.01:
+                bottom_clamp = min(bottom_clamp, sy1 / float(sh))
+        if ry1 <= 0.01 and ry2 >= 0.99:
+            if rx1 <= 0.01 and rx2 < 0.99:
+                left_clamp = max(left_clamp, sx2 / float(sw))
+            elif rx2 >= 0.99 and rx1 > 0.01:
+                right_clamp = min(right_clamp, sx1 / float(sw))
+
     ignored_mask = np.zeros((sh, sw), dtype=bool)
     for region in ignore_regions:
         bounds = _region_pixel_bounds(sw, sh, region)
         if bounds is not None:
             px1, py1, px2, py2 = bounds
             ignored_mask[py1:py2, px1:px2] = True
+            _update_edge_clamps(region, bounds)
 
     if chrome_regions:
         candidate_mask = ignored_mask.copy()
@@ -306,9 +408,11 @@ def detect_content_bounds(
                 chrome_bounds.append((region, bounds))
         bg_color = _estimate_interior_bg_color(small, candidate_mask)
         for region, bounds in chrome_bounds:
-            if _is_chrome_strip(small, region, bounds, bg_color):
-                px1, py1, px2, py2 = bounds
-                ignored_mask[py1:py2, px1:px2] = True
+            stripped = _detect_chrome_strip_bounds(small, region, bounds, bg_color)
+            if stripped is not None:
+                sx1, sy1, sx2, sy2 = stripped
+                ignored_mask[sy1:sy2, sx1:sx2] = True
+                _update_edge_clamps(region, stripped)
     else:
         # Estimate background color from non-ignored outer border pixels (works for light & dark mode).
         border_pixels = np.concatenate(
@@ -349,13 +453,23 @@ def detect_content_bounds(
     y2 = int(ys.max()) + 1
 
     area_ratio = ((x2 - x1) * (y2 - y1)) / float(sw * sh)
-    if area_ratio < min_area_ratio or area_ratio > max_area_ratio:
+    if area_ratio < min_area_ratio:
+        return None
+    if area_ratio > max_area_ratio:
+        has_edge_clamp = (
+            left_clamp > 0.0
+            or top_clamp > 0.0
+            or right_clamp < 1.0
+            or bottom_clamp < 1.0
+        )
+        if has_edge_clamp and left_clamp < right_clamp and top_clamp < bottom_clamp:
+            return (left_clamp, top_clamp, right_clamp, bottom_clamp)
         return None
 
-    left = max(0.0, (x1 / float(sw)) - padding)
-    top = max(0.0, (y1 / float(sh)) - padding)
-    right = min(1.0, (x2 / float(sw)) + padding)
-    bottom = min(1.0, (y2 / float(sh)) + padding)
+    left = max(left_clamp, (x1 / float(sw)) - padding)
+    top = max(top_clamp, (y1 / float(sh)) - padding)
+    right = min(right_clamp, (x2 / float(sw)) + padding)
+    bottom = min(bottom_clamp, (y2 / float(sh)) + padding)
     if left >= right or top >= bottom:
         return None
     return (left, top, right, bottom)
@@ -435,11 +549,16 @@ def detect_visual_figure(
         diff = np.abs(image.astype(np.int16) - bg_scalar)
 
     fg_mask = (diff > 20).astype(np.uint8) * 255
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    edges = cv2.Canny(gray, 50, 150)
+    ocr_rects: list[tuple[int, int, int, int]] = []
     for box in ocr_boxes:
         rect = _ocr_box_to_rect(box, w, h)
         if rect is not None:
             bx1, by1, bx2, by2 = rect
             fg_mask[by1:by2, bx1:bx2] = 0
+            edges[by1:by2, bx1:bx2] = 0
+            ocr_rects.append(rect)
 
     if int(np.count_nonzero(fg_mask)) < 100:
         return VisualFigureResult(has_figure=False, figure_area_ratio=0.0, max_contour_dims=(0, 0))
@@ -451,10 +570,17 @@ def detect_visual_figure(
     union_mask = np.zeros((h, w), dtype=np.uint8)
     max_dims = (0, 0)
     max_box_area = 0
+    best_edge_density = 0.0
     for contour in contours:
         cx, cy, cw, ch = cv2.boundingRect(contour)
         box_area = cw * ch
         if cw < 40 or ch < 40 or box_area < 2500:
+            continue
+        aspect = cw / float(ch)
+        if aspect > 8.0 or aspect < 0.125:
+            continue
+        # Ignore small edge-hugging UI icons/logos near top or bottom crop borders.
+        if cw < 100 and ch < 100 and (cy <= 16 or (cy + ch) >= (h - 16)):
             continue
         ink_pixels = int(np.count_nonzero(fg_mask[cy : cy + ch, cx : cx + cw]))
         if ink_pixels < 100:
@@ -465,16 +591,53 @@ def detect_visual_figure(
         # Ignore full-width header/footer chrome strips touching top or bottom edges.
         if cw >= 0.90 * w and ch <= 0.30 * h and (cy <= 2 or (cy + ch) >= (h - 2)):
             continue
+
+        encloses_ocr = False
+        for bx1, by1, bx2, by2 in ocr_rects:
+            ix1 = max(cx, bx1)
+            iy1 = max(cy, by1)
+            ix2 = min(cx + cw, bx2)
+            iy2 = min(cy + ch, by2)
+            if ix2 > ix1 and iy2 > iy1:
+                ocr_area = max(1, (bx2 - bx1) * (by2 - by1))
+                if ((ix2 - ix1) * (iy2 - iy1)) >= 0.5 * ocr_area:
+                    encloses_ocr = True
+                    break
+
+        inset = min(7, max(4, min(cw, ch) // 6))
+        ix1 = cx + inset
+        iy1 = cy + inset
+        ix2 = cx + cw - inset
+        iy2 = cy + ch - inset
+        if ix2 <= ix1 or iy2 <= iy1:
+            continue
+        interior_area = (ix2 - ix1) * (iy2 - iy1)
+        interior_edge_count = int(np.count_nonzero(edges[iy1:iy2, ix1:ix2]))
+        interior_ink = int(np.count_nonzero(fg_mask[iy1:iy2, ix1:ix2]))
+        interior_edge_density = interior_edge_count / float(interior_area)
+        min_edges = 180 if encloses_ocr else 120
+        min_ink = 180 if encloses_ocr else 100
+        min_density = 0.006 if encloses_ocr else 0.003
+        if (
+            interior_edge_count < min_edges
+            or interior_ink < min_ink
+            or interior_edge_density < min_density
+        ):
+            continue
+
         union_mask[cy : cy + ch, cx : cx + cw] = 1
         if box_area > max_box_area:
             max_box_area = box_area
             max_dims = (cw, ch)
+            best_edge_density = interior_edge_density
 
     area_ratio = float(np.count_nonzero(union_mask)) / float(w * h)
+    detail = f"{max_dims[0]}x{max_dims[1]},int_edge={best_edge_density:.2f}" if max_box_area > 0 else ""
     return VisualFigureResult(
         has_figure=max_box_area > 0,
         figure_area_ratio=round(min(1.0, area_ratio), 4),
         max_contour_dims=max_dims,
+        detail=detail,
     )
 
 

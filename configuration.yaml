@@ -41,8 +41,8 @@ detection:
   near_miss_buffer_size: 30
   # Normalized [x1, y1, x2, y2] rectangles (0.0..1.0) ignored during change/hash/crop checks:
   ignore_regions:
-    - [0.0, 0.0, 1.0, 0.08]   # Browser tabs / address bar
-    - [0.0, 0.95, 1.0, 1.0]   # OS taskbar / footer
+    - [0.0, 0.0, 1.0, 0.13]   # Browser tabs / address bar / bookmarks bar
+    - [0.0, 0.94, 1.0, 1.0]   # OS taskbar / footer
   upload_crop:
     mode: content
     padding: 0.04
@@ -62,7 +62,7 @@ llm:
   temperature: 0
   stream: true
   text_only_fast_path: true
-  text_only_min_ocr_score: 0.90
+  text_only_min_ocr_score: 0.84
   timeout: 60
 
 server:

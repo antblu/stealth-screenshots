@@ -265,3 +265,43 @@ async def test_tiered_routing_fast_model_for_text_only_and_fallback_on_429_and_t
         assert r_to.model == "reliable-fallback"
         assert seen[3]["model"] == "primary-vision"
         assert seen[4]["model"] == "reliable-fallback"
+
+
+@pytest.mark.asyncio
+async def test_superseded_during_sse_streaming_raises_superseded_without_wrapping() -> None:
+    import asyncio
+    from app.llm.client import LLMRequestSuperseded
+    from app.metrics import MetricsRegistry
+
+    superseded = asyncio.Event()
+    metrics = MetricsRegistry()
+
+    class _SlowSseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"Part 1 "}}]}\n\n'
+            superseded.set()
+            yield b'data: {"choices":[{"delta":{"content":"Part 2"}}]}\n\n'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            stream=_SlowSseStream(),
+        )
+
+    cfg = LLMConfig(
+        endpoint="https://llm.example.com/v1/chat/completions",
+        model="vision",
+        stream=True,
+        max_retries=0,
+    )
+    async with MultimodalLLMClient(
+        cfg, "Answer only.", metrics=metrics, transport=httpx.MockTransport(handler)
+    ) as client:
+        with pytest.raises(LLMRequestSuperseded) as exc_info:
+            await client.answer_question(
+                make_question_jpeg(["Question 1: Test?"]),
+                superseded=superseded,
+            )
+    assert exc_info.value.attempted is True
+    assert metrics.llm_requests_failed == 0

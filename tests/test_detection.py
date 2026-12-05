@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import Mock
 
+import pytest
+
 from app.config import DetectionConfig
 from app.detection.classifier import classify_question
 from app.detection.similarity import DuplicateDetector, normalize_text, text_similarity
@@ -1060,3 +1062,327 @@ def test_visual_figure_confidence_boost_and_structured_ocr_with_crop_before_ocr(
     plain_details = ocr.extract_details(plain_roi)
     plain_fig = detect_visual_figure(plain_roi, plain_details.boxes)
     assert plain_fig.has_figure is False
+
+
+def test_text_only_question_still_deduplicates_if_non_figure_phash_shifts() -> None:
+    import cv2
+    from app.detection.ocr import OcrResult
+    from app.detection.visual import encode_jpeg
+
+    class _BoxStubOcr:
+        def extract_text(self, image) -> str:
+            return self.extract_details(image).text
+
+        def extract_details(self, image) -> OcrResult:
+            return OcrResult(
+                text="Question 1: What is the capital of France?\nA. Berlin\nB. Paris",
+                boxes=[[30, 60, 760, 220]],
+                scores=[0.96],
+                mean_score=0.96,
+            )
+
+    q1 = make_question_jpeg(
+        ["Question 1: What is the capital of France?", "A. Berlin", "B. Paris"],
+        bg_color=(255, 255, 255),
+        header_color=(255, 255, 255),
+    )
+    img2 = decode_jpeg(q1)
+    assert img2 is not None
+    # Large UI banner/tooltip change shifts cropped pHash > 10 without adding a real figure or changing text
+    cv2.rectangle(img2, (0, 310), (799, 340), (40, 40, 40), -1)
+    q1_banner_shift = encode_jpeg(img2)
+
+    detector = QuestionDetector(
+        DetectionConfig(
+            stability_frames=1,
+            settle_seconds=0.0,
+            crop_before_ocr=False,
+            visual_change_phash_threshold=4,
+        ),
+        ocr_engine=_BoxStubOcr(),
+    )
+    assert detector.evaluate_frame(q1).should_process is True
+    res2 = detector.evaluate_frame(q1_banner_shift)
+    assert res2.should_process is False
+    assert res2.reason == "duplicate_question"
+
+
+def test_text_only_classifier_allows_clean_networking_text_and_reports_vision_reasons() -> None:
+    from app.detection.classifier import evaluate_text_only_safety
+    from app.detection.ocr import OcrResult
+
+    # Pure-text networking/IT MCQs with previously over-broad words & inline punctuation
+    pure_text_cases = [
+        (
+            "Question 1: Which of the options below describes TCP/IP on 10.0.0.1/24 at port 443?\n"
+            "A. ARP maps IP to MAC using the routing table\n"
+            "B. Docker image uses a virtual circuit (RFC 1918) with 24-bit mask\n"
+            "C. Studies have shown 50% gain\n"
+            "D. All of the above\n"
+            "E. None of the above"
+        ),
+        "Question 2: Select the true statement:\nA. First choice\nB. None of the above",
+    ]
+    for txt in pure_text_cases:
+        safe, reason = evaluate_text_only_safety(
+            txt, has_visual_figure=False, ocr_score=0.92, min_ocr_score=0.84
+        )
+        assert safe is True, f"Expected text_only, got {reason} for: {txt}"
+        assert reason is None
+
+    # Low OCR score
+    safe, reason = evaluate_text_only_safety(
+        pure_text_cases[0], has_visual_figure=False, ocr_score=0.79, min_ocr_score=0.84
+    )
+    assert safe is False
+    assert reason == "ocr_score(0.79<0.84)"
+
+    # Contextual visual keywords must still escalate
+    for cue_text in (
+        "Question 3: Based on the table below, which host is unreachable?",
+        "Question 4: Refer to the figure shown to determine the slope.",
+    ):
+        safe, reason = evaluate_text_only_safety(
+            cue_text, has_visual_figure=False, ocr_score=0.95, min_ocr_score=0.84
+        )
+        assert safe is False
+        assert reason is not None and reason.startswith("visual_keyword(")
+
+    # Math/code must still escalate
+    for mc_text, expected_sub in (
+        ("Evaluate: 3x^2 - 12 = 0\nA) 2\nB) -2", "math_code(symbolic_math)"),
+        ("Output of:\nfor i in range(3): print(i)\nA) 0 1 2", "math_code(multiline_code)"),
+        ("Compute ∫ x dx for π ≤ θ", "math_code(non_ascii_symbol)"),
+    ):
+        safe, reason = evaluate_text_only_safety(
+            mc_text, has_visual_figure=False, ocr_score=0.96, min_ocr_score=0.84
+        )
+        assert safe is False
+        assert reason == expected_sub
+
+    # Character-weighted OCR confidence ignores 2 stray 1-char low-score UI artifact boxes
+    ocr_res = OcrResult(
+        text="Question 5: Which protocol resolves IP addresses to MAC addresses?\nO\n*",
+        boxes=[[10, 10, 500, 40], [10, 60, 24, 74], [10, 90, 24, 104]],
+        scores=[0.93, 0.52, 0.52],
+        mean_score=0.6567,
+    )
+    assert ocr_res.weighted_score is not None
+    assert ocr_res.weighted_score >= 0.84
+    safe, reason = evaluate_text_only_safety(
+        ocr_res.text,
+        has_visual_figure=False,
+        ocr_score=ocr_res.weighted_score,
+        min_ocr_score=0.84,
+    )
+    assert safe is True
+    assert reason is None
+
+
+def test_detect_visual_figure_ignores_realistic_web_ui_mcq_chrome() -> None:
+    import cv2
+    import numpy as np
+    from app.detection.ocr import RapidOcrEngine
+    from app.detection.visual import detect_visual_figure
+
+    img = np.full((720, 1280, 3), (248, 249, 252), dtype=np.uint8)
+    # Top progress bar (wide extreme aspect ratio) and small corner icon
+    cv2.rectangle(img, (40, 20), (1240, 32), (220, 224, 232), -1)
+    cv2.rectangle(img, (40, 20), (540, 32), (59, 130, 246), -1)
+    cv2.rectangle(img, (1210, 8), (1264, 62), (100, 110, 130), 2)
+    cv2.circle(img, (1237, 35), 14, (59, 130, 246), 2)
+    # Question prompt
+    cv2.putText(
+        img,
+        "Question 1: Which protocol maps IP to MAC?",
+        (120, 120),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.9,
+        (24, 26, 32),
+        2,
+    )
+    # Bordered option cards with radio buttons
+    options = ["A. ARP", "B. DNS", "C. HTTP", "D. SNMP"]
+    for idx, opt in enumerate(options):
+        y1 = 175 + idx * 88
+        y2 = y1 + 66
+        cv2.rectangle(img, (120, y1), (760, y2), (255, 255, 255), -1)
+        cv2.rectangle(img, (120, y1), (760, y2), (205, 212, 224), 2)
+        cv2.circle(img, (152, (y1 + y2) // 2), 10, (130, 140, 155), 2)
+        cv2.putText(
+            img,
+            opt,
+            (182, (y1 + y2) // 2 + 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            (28, 30, 36),
+            2,
+        )
+    # Colored filled "Next" button
+    cv2.rectangle(img, (600, 565), (760, 620), (37, 99, 235), -1)
+    cv2.putText(
+        img,
+        "Next",
+        (648, 601),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.8,
+        (255, 255, 255),
+        2,
+    )
+
+    ocr = RapidOcrEngine(threads=2)
+    details = ocr.extract_details(img)
+    assert "ARP" in details.text
+    fig = detect_visual_figure(img, details.boxes)
+    assert fig.has_figure is False, f"False visual figure on UI MCQ: {fig}"
+
+
+@pytest.mark.asyncio
+async def test_worker_decision_log_and_manual_vision_reasons(caplog) -> None:
+    import logging
+    import httpx
+    from app.llm.client import MultimodalLLMClient
+    from app.metrics import MetricsRegistry
+    from app.processing.worker import ProcessingWorker
+    from app.source.buffer import BoundedFrameBuffer
+    from app.storage.repository import InMemoryQuestionRepository
+    from tests.conftest import make_test_config
+    from app.detection.ocr import OcrResult
+
+    class _StubOcr:
+        name = "stub"
+
+        def __init__(self) -> None:
+            self.entries: dict[int, OcrResult] = {}
+
+        def extract_text(self, image) -> str:
+            return self.extract_details(image).text
+
+        def extract_details(self, image) -> OcrResult:
+            return self.entries.get(int(image.mean()), OcrResult(text="", boxes=[], scores=[], mean_score=0.0))
+
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.detection.crop_before_ocr = False
+    cfg.llm.text_only_fast_path = True
+    cfg.llm.text_only_min_ocr_score = 0.84
+
+    plain_jpg = make_question_jpeg(["Question 1: What is TCP/IP?\nA. Protocol suite\nB. None of the above"], bg_color=(255, 255, 255))
+    low_jpg = make_question_jpeg(["Question 2: What is UDP?"], bg_color=(235, 235, 235))
+    ocr = _StubOcr()
+    ocr.entries[int(decode_jpeg(plain_jpg).mean())] = OcrResult(
+        text="Question 1: What is TCP/IP?\nA. Protocol suite\nB. None of the above",
+        boxes=[[0, 0, 700, 140]],
+        scores=[0.95],
+        mean_score=0.95,
+    )
+    ocr.entries[int(decode_jpeg(low_jpg).mean())] = OcrResult(
+        text="Question 2: What is UDP?\nA. Stateless\nB. Stateful",
+        boxes=[[0, 0, 700, 140]],
+        scores=[0.78],
+        mean_score=0.78,
+    )
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    caplog.set_level(logging.INFO, logger="app.processing.worker")
+    async with MultimodalLLMClient(cfg.llm, "Answer.", transport=httpx.MockTransport(handler)) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=ocr),
+            llm_client=client,
+            repository=InMemoryQuestionRepository(),
+            metrics=MetricsRegistry(),
+            model_name=cfg.llm.model,
+        )
+        await worker.process_one(1, plain_jpg)
+        await worker.process_one(2, low_jpg)
+        await worker.attach_view()
+        await worker.retry_full()
+
+    decision_lines = [r.message for r in caplog.records if "decision=sent" in r.message]
+    assert len(decision_lines) == 4
+    assert "mode=text_only" in decision_lines[0] and "vision_reason=none" in decision_lines[0]
+    assert "mode=vision" in decision_lines[1] and "vision_reason=ocr_score(0.78<0.84)" in decision_lines[1]
+    assert "mode=vision" in decision_lines[2] and "vision_reason=manual_override" in decision_lines[2]
+    assert "mode=vision" in decision_lines[3] and "vision_reason=manual_override" in decision_lines[3]
+
+
+@pytest.mark.asyncio
+async def test_blocked_ocr_terms_omitted_from_llm_payload() -> None:
+    import json
+    import httpx
+    from app.detection.classifier import content_lines, sanitize_ocr_text_for_llm
+    from app.detection.ocr import OcrResult
+    from app.llm.client import MultimodalLLMClient, build_chat_payload
+    from app.metrics import MetricsRegistry
+    from app.processing.worker import ProcessingWorker
+    from app.source.buffer import BoundedFrameBuffer
+    from app.storage.repository import InMemoryQuestionRepository
+    from tests.conftest import make_test_config
+
+    raw = (
+        "LinkedIn | Learning Career Hub\n"
+        "Pearson OnVUE\n"
+        "Time Remaining: 12:34\n"
+        "Question 1: On LinkedIn Learning Career Hub, which Pearson OnVue rule applies?\n"
+        "A. TCP/IP\n"
+        "B. None of the above\n"
+        "Submit"
+    )
+    sanitized = sanitize_ocr_text_for_llm(raw)
+    for term in ("linkedin", "learning career hub", "pearson", "onvue", "time remaining", "submit"):
+        assert term not in sanitized.lower()
+    assert "Question 1:" in sanitized
+    assert "TCP/IP" in sanitized
+    cleaned_joined = "\n".join(content_lines(raw))
+    assert "None of the above" in cleaned_joined
+    assert "12:34" not in cleaned_joined
+
+    payload = build_chat_payload(
+        jpeg_bytes=b"",
+        model="test-model",
+        system_prompt="Answer.",
+        text_only_content=raw,
+    )
+    user_msg = payload["messages"][1]["content"]
+    for term in ("linkedin", "learning career hub", "pearson", "onvue", "time remaining", "submit"):
+        assert term not in user_msg.lower()
+
+    class _StubOcr:
+        name = "stub"
+
+        def extract_text(self, image) -> str:
+            return raw
+
+        def extract_details(self, image) -> OcrResult:
+            return OcrResult(text=raw, boxes=[[0, 0, 700, 140]], scores=[0.96], mean_score=0.96)
+
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.detection.crop_before_ocr = False
+    cfg.llm.text_only_fast_path = True
+    cfg.llm.text_only_min_ocr_score = 0.84
+
+    sent_bodies: list[dict] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(req.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "A"}}]})
+
+    jpg = make_question_jpeg(["Question 1: Which rule applies?", "A. TCP/IP", "B. None of the above"])
+    async with MultimodalLLMClient(cfg.llm, "Answer.", transport=httpx.MockTransport(handler)) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=_StubOcr()),
+            llm_client=client,
+            repository=InMemoryQuestionRepository(),
+            metrics=MetricsRegistry(),
+            model_name=cfg.llm.model,
+        )
+        await worker.process_one(1, jpg)
+
+    assert len(sent_bodies) == 1
+    sent_text = sent_bodies[0]["messages"][1]["content"]
+    assert isinstance(sent_text, str)
+    for term in ("linkedin", "learning career hub", "pearson", "onvue", "time remaining", "submit"):
+        assert term not in sent_text.lower()

@@ -6,6 +6,7 @@ import logging
 import os
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -18,6 +19,42 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def compute_weighted_ocr_score(
+    lines: Sequence[str],
+    scores: Sequence[float],
+) -> float:
+    """Compute character-length-weighted OCR confidence, ignoring noisy 1-2 char artifacts."""
+    if not scores:
+        return 0.0
+    weighted_sum = 0.0
+    total_weight = 0
+    fallback_sum = 0.0
+    fallback_weight = 0
+    for idx, score in enumerate(scores):
+        raw_line = lines[idx] if idx < len(lines) else ""
+        stripped = raw_line.strip()
+        char_len = len(stripped)
+        weight = max(1, char_len)
+        fallback_sum += score * weight
+        fallback_weight += weight
+        if char_len == 0:
+            continue
+        is_noisy_artifact = (
+            char_len <= 2
+            and score < 0.75
+            and (char_len == 1 or not any(ch.isalnum() for ch in stripped))
+        )
+        if is_noisy_artifact:
+            continue
+        weighted_sum += score * char_len
+        total_weight += char_len
+    if total_weight > 0:
+        return float(weighted_sum / total_weight)
+    if fallback_weight > 0:
+        return float(fallback_sum / fallback_weight)
+    return float(sum(scores) / len(scores))
+
+
 @dataclass(frozen=True, slots=True)
 class OcrResult:
     """Structured OCR output with recognized text, bounding boxes, and confidences."""
@@ -26,6 +63,19 @@ class OcrResult:
     boxes: list[Any] = field(default_factory=list)
     scores: list[float] = field(default_factory=list)
     mean_score: float = 0.0
+    weighted_score: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.weighted_score is None:
+            if self.scores:
+                lines = [ln for ln in self.text.splitlines() if ln.strip()]
+                if len(lines) == len(self.scores):
+                    computed = compute_weighted_ocr_score(lines, self.scores)
+                else:
+                    computed = float(sum(self.scores) / len(self.scores))
+            else:
+                computed = float(self.mean_score)
+            object.__setattr__(self, "weighted_score", computed)
 
 
 class OcrEngine(Protocol):
@@ -92,7 +142,14 @@ class RapidOcrEngine:
                 scores.append(raw_scores[idx])
         text = "\n".join(lines)
         mean_score = float(sum(scores) / len(scores)) if scores else 0.0
-        return OcrResult(text=text, boxes=boxes, scores=scores, mean_score=mean_score)
+        weighted_score = compute_weighted_ocr_score(lines, scores)
+        return OcrResult(
+            text=text,
+            boxes=boxes,
+            scores=scores,
+            mean_score=mean_score,
+            weighted_score=weighted_score,
+        )
 
     def extract_text(self, image: np.ndarray) -> str:
         return self.extract_details(image).text

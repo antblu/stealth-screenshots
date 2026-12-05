@@ -149,6 +149,7 @@ class DuplicateDetector:
         prompt_text: str = "",
         prompt_is_interrogative: bool = False,
         similarity_threshold: float | None = None,
+        allow_visual_override: bool = True,
     ) -> DuplicateMatch:
         """Check candidate against committed and pending questions in the window."""
         threshold = (
@@ -177,7 +178,8 @@ class DuplicateDetector:
                 continue
 
             if (
-                p_dist is not None
+                allow_visual_override
+                and p_dist is not None
                 and self._visual_change_phash_threshold is not None
                 and self._visual_change_phash_threshold < 64
                 and p_dist > self._visual_change_phash_threshold
@@ -198,12 +200,14 @@ class DuplicateDetector:
             if text_sim is not None and (best_similarity is None or text_sim > best_similarity):
                 best_similarity = text_sim
 
+            pair_v_thresh = self._visual_change_phash_threshold if allow_visual_override else 64
             matched = self.is_pair_duplicate(
                 normalized_text,
                 entry.normalized_text,
                 phash=phash,
                 prev_phash=entry.phash,
                 similarity_threshold=threshold,
+                visual_change_phash_threshold=pair_v_thresh,
             )
             allow_prompt_fallback = True
             if normalized_text and entry.normalized_text and question_number is None:
@@ -227,6 +231,7 @@ class DuplicateDetector:
                     phash=phash,
                     prev_phash=entry.phash,
                     similarity_threshold=threshold,
+                    visual_change_phash_threshold=self._visual_change_phash_threshold,
                 )
                 if matched:
                     prompt_sim = float(fuzz.ratio(prompt_text, entry.prompt_text))

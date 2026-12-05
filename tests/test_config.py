@@ -51,7 +51,7 @@ def test_load_project_configuration_yaml(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cfg.detection.hot_tile_max_changed_fraction == 0.005
     assert cfg.detection.hot_tile_max_tiles_per_frame == 3
     assert cfg.detection.hot_tile_reset_changed_fraction == 0.02
-    assert cfg.detection.ignore_regions == [(0.0, 0.0, 1.0, 0.08), (0.0, 0.95, 1.0, 1.0)]
+    assert cfg.detection.ignore_regions == [(0.0, 0.0, 1.0, 0.13), (0.0, 0.94, 1.0, 1.0)]
     assert cfg.detection.min_question_confidence == 0.6
     assert cfg.detection.crop is None
     assert cfg.detection.upload_crop is not None
@@ -161,7 +161,7 @@ def test_milestone2_detection_defaults_loaded_from_configuration_yaml(
     assert cfg.detection.crop_before_ocr is True
     assert cfg.detection.visual_figure_confidence_boost == 0.25
     assert cfg.llm.text_only_fast_path is True
-    assert cfg.llm.text_only_min_ocr_score == 0.90
+    assert cfg.llm.text_only_min_ocr_score == 0.84
     assert cfg.llm.fast_model is None
     assert cfg.llm.fallback_model is None
     assert cfg.llm.fallback_timeout_seconds is None

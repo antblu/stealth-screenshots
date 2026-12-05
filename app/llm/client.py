@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from app.config import LLMConfig
-from app.detection.classifier import is_safe_text_only_question
+from app.detection.classifier import evaluate_text_only_safety, is_safe_text_only_question, sanitize_ocr_text_for_llm
 from app.metrics import MetricsRegistry
 from app.tls import mounted_ca_context
 
@@ -48,6 +48,9 @@ class LLMResponse:
     model: str
     first_upload_completed_mono: float | None = None
     response_completed_mono: float | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,7 +155,7 @@ def build_chat_payload(
         )
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     if text_only_content is not None and not prior_views:
-        messages.append({"role": "user", "content": text_only_content})
+        messages.append({"role": "user", "content": sanitize_ocr_text_for_llm(text_only_content)})
     else:
         media_type = image_media_type or _infer_media_type(jpeg_bytes)
         image_parts = []
@@ -172,6 +175,8 @@ def build_chat_payload(
         "stream": stream,
         "messages": messages,
     }
+    if stream:
+        payload["stream_options"] = {"include_usage": True}
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     if prompt_cache_key:
@@ -299,22 +304,41 @@ class MultimodalLLMClient:
     async def __aexit__(self, *args: Any) -> None:
         await self.aclose()
 
+    def evaluate_text_only_route(
+        self,
+        text: str,
+        *,
+        has_visual_figure: bool,
+        ocr_score: float,
+        figure_detail: str = "",
+    ) -> tuple[bool, str | None]:
+        """Return ``(use_text_only, vision_reason)`` for config and visual-safety rules."""
+        if not self._config.text_only_fast_path:
+            return False, "fast_path_disabled"
+        return evaluate_text_only_safety(
+            text,
+            has_visual_figure=has_visual_figure,
+            ocr_score=ocr_score,
+            min_ocr_score=self._config.text_only_min_ocr_score,
+            figure_detail=figure_detail,
+        )
+
     def text_only_allowed(
         self,
         text: str,
         *,
         has_visual_figure: bool,
         ocr_mean_score: float,
+        figure_detail: str = "",
     ) -> bool:
         """Return True when config and strict visual-safety rules permit text-only mode."""
-        if not self._config.text_only_fast_path:
-            return False
-        return is_safe_text_only_question(
+        allowed, _ = self.evaluate_text_only_route(
             text,
             has_visual_figure=has_visual_figure,
-            ocr_mean_score=ocr_mean_score,
-            min_ocr_score=self._config.text_only_min_ocr_score,
+            ocr_score=ocr_mean_score,
+            figure_detail=figure_detail,
         )
+        return allowed
 
     def select_model(
         self,
@@ -428,6 +452,19 @@ class MultimodalLLMClient:
                         self._metrics.inc("llm_retries")
                 attempts += 1
 
+                usage_info: dict[str, int | None] = {
+                    "prompt_tokens": None,
+                    "completion_tokens": None,
+                    "total_tokens": None,
+                }
+
+                def _record_usage(raw_usage: Any) -> None:
+                    if isinstance(raw_usage, dict):
+                        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                            val = raw_usage.get(key)
+                            if isinstance(val, int):
+                                usage_info[key] = val
+
                 async def _execute_once() -> str:
                     nonlocal first_upload_mono
                     response = await client.send(req, stream=self._config.stream)
@@ -475,6 +512,7 @@ class MultimodalLLMClient:
                                     chunk = json.loads(data_str)
                                 except ValueError as exc:
                                     raise LLMClientError(f"Malformed SSE JSON chunk: {exc}") from exc
+                                _record_usage(chunk.get("usage"))
                                 delta = extract_stream_delta_text(chunk)
                                 if delta:
                                     delta_parts.append(delta)
@@ -487,6 +525,7 @@ class MultimodalLLMClient:
                         if self._config.stream:
                             await response.aread()
                         data = response.json()
+                        _record_usage(data.get("usage"))
                         return extract_response_text(data)
                     finally:
                         if self._config.stream:
@@ -510,7 +549,12 @@ class MultimodalLLMClient:
                     model=active_model,
                     first_upload_completed_mono=first_upload_mono,
                     response_completed_mono=completed_mono,
+                    prompt_tokens=usage_info["prompt_tokens"],
+                    completion_tokens=usage_info["completion_tokens"],
+                    total_tokens=usage_info["total_tokens"],
                 )
+            except LLMRequestSuperseded:
+                raise
             except LLMClientError:
                 if self._metrics is not None:
                     self._metrics.inc("llm_requests_failed")

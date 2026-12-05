@@ -24,6 +24,13 @@ class QuestionRecord:
     answer_text: str | None = None
     error: str | None = None
     latency_ms: float | None = None
+    image_bytes: bytes | None = None
+    image_media_type: str = "image/jpeg"
+    submission_mode: str = "image"
+    sent_text: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
 
 
 class InMemoryQuestionRepository:
@@ -120,6 +127,42 @@ class InMemoryQuestionRepository:
             self._records[qid] = record
             self._notify_locked("question_pending", record)
             return record
+
+    def set_submission_payload(
+        self,
+        question_id: str,
+        *,
+        image_bytes: bytes | None,
+        image_media_type: str,
+        submission_mode: str,
+        sent_text: str | None,
+    ) -> None:
+        """Attach captured screenshot and submission mode metadata to a record."""
+        with self._lock:
+            record = self._records.get(question_id)
+            if record is None:
+                return
+            record.image_bytes = image_bytes
+            record.image_media_type = image_media_type
+            record.submission_mode = submission_mode
+            record.sent_text = sent_text
+
+    def set_usage(
+        self,
+        question_id: str,
+        *,
+        prompt_tokens: int | None,
+        completion_tokens: int | None,
+        total_tokens: int | None,
+    ) -> None:
+        """Store token usage counts reported by the LLM endpoint."""
+        with self._lock:
+            record = self._records.get(question_id)
+            if record is None:
+                return
+            record.prompt_tokens = prompt_tokens
+            record.completion_tokens = completion_tokens
+            record.total_tokens = total_tokens
 
     def update_partial_answer(
         self,

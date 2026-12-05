@@ -6,6 +6,7 @@ import argparse
 import math
 import os
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Iterable
 
@@ -14,7 +15,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from app.config import AppConfig, DetectionConfig, LLMConfig, load_config  # noqa: E402
-from app.detection.classifier import is_safe_text_only_question  # noqa: E402
+from app.detection.classifier import evaluate_text_only_safety  # noqa: E402
 from app.detection.state import QuestionDetector  # noqa: E402
 from app.detection.visual import decode_jpeg  # noqa: E402
 
@@ -107,6 +108,7 @@ def run_benchmark(
     ocr_samples: list[float] = []
     raw_tokens_est = 0
     actual_tokens_est = 0
+    vision_reasons: Counter[str] = Counter()
     active_conv_id: str | None = None
     seq = 0
 
@@ -137,16 +139,21 @@ def run_benchmark(
             detector.commit_question(
                 res.dedup_token, answer_id=answer_id, conversation_id=conv_id
             )
-            use_text_only = (
-                not res.is_continuation
-                and llm_config.text_only_fast_path
-                and is_safe_text_only_question(
+            if res.is_continuation:
+                use_text_only = False
+                vision_reason: str | None = "scroll_continuation"
+            elif not llm_config.text_only_fast_path:
+                use_text_only = False
+                vision_reason = "fast_path_disabled"
+            else:
+                ocr_score = res.ocr_weighted_score or res.ocr_mean_score
+                use_text_only, vision_reason = evaluate_text_only_safety(
                     res.raw_text,
                     has_visual_figure=res.has_visual_figure,
-                    ocr_mean_score=res.ocr_mean_score,
+                    ocr_score=ocr_score,
                     min_ocr_score=llm_config.text_only_min_ocr_score,
+                    figure_detail=res.figure_detail,
                 )
-            )
             raw_tokens_est += per_frame_raw_tokens
             if use_text_only:
                 text_only_triggers += 1
@@ -154,6 +161,8 @@ def run_benchmark(
                 actual_tokens_est += 250 + max(1, len(clean) // 4)
             else:
                 vision_triggers += 1
+                reason_key = (vision_reason or "unknown").split("(", 1)[0]
+                vision_reasons[reason_key] += 1
                 up_w = res.upload_width or raw_w
                 up_h = res.upload_height or raw_h
                 actual_tokens_est += _estimate_vision_prompt_tokens(up_w, up_h)
@@ -184,14 +193,23 @@ def run_benchmark(
         "actual_tokens_est": actual_tokens_est,
         "saved_tokens": saved_tokens,
         "saved_pct": round(saved_pct, 1),
+        "vision_reasons": dict(vision_reasons),
     }
 
 
 def format_summary_table(stats: dict[str, object]) -> str:
+    vision_reasons = stats.get("vision_reasons") or {}
+    if isinstance(vision_reasons, dict) and vision_reasons:
+        reasons_str = ", ".join(
+            f"{k}={v}" for k, v in sorted(vision_reasons.items(), key=lambda kv: (-kv[1], kv[0]))
+        )
+    else:
+        reasons_str = "none"
     rows = [
         ("Total frames", stats["total_frames"]),
         ("Settled frames (OCR run)", stats["settled_frames"]),
         ("Vision triggers", stats["vision_triggers"]),
+        ("Vision Escalation Reasons", reasons_str),
         ("Text-only triggers", stats["text_only_triggers"]),
         ("Cached replay hits", stats["cached_replays"]),
         ("Duplicate skips", stats["duplicate_skips"]),

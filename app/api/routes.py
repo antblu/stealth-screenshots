@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from app.api.auth import require_bearer_token
 from app.api.schemas import (
@@ -275,3 +275,342 @@ async def get_near_misses(request: Request) -> dict[str, Any]:
     """Return buffered gray-zone and low-similarity near-miss rejections for auditing."""
     items = request.app.state.container.detector.get_near_misses()
     return {"items": items, "total": len(items)}
+
+
+@router.get(
+    "/latest/image",
+    dependencies=[Depends(require_bearer_token)],
+    tags=["questions"],
+)
+async def get_latest_image(request: Request) -> Response:
+    """Return the screenshot associated with the most recent completed answer."""
+    repo = request.app.state.container.repository
+    record = repo.get_latest_completed()
+    if record is None or record.submission_mode == "text_only" or not record.image_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No completed question image available",
+            headers=_LIVE_HEADERS,
+        )
+    return Response(
+        content=record.image_bytes,
+        media_type=record.image_media_type,
+        headers=_LIVE_HEADERS,
+    )
+
+
+@router.get(
+    "/ui/latest",
+    dependencies=[Depends(require_bearer_token)],
+    tags=["ui"],
+)
+async def get_ui_latest(request: Request, response: Response) -> dict[str, Any]:
+    """Return latest completed answer along with prompt text and image metadata for /ui."""
+    repo = request.app.state.container.repository
+    record = repo.get_latest_completed()
+    if record is None:
+        if repo.get_latest() is not None:
+            response.status_code = status.HTTP_204_NO_CONTENT
+            response.headers.update(_LIVE_HEADERS)
+            return {}
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No completed question yet",
+            headers=_LIVE_HEADERS,
+        )
+    response.headers.update(_LIVE_HEADERS)
+    return {
+        "id": record.id,
+        "frame_id": record.frame_id,
+        "model": record.model,
+        "latency_ms": record.latency_ms,
+        "completed_at": record.completed_at.isoformat() if record.completed_at else None,
+        "answer_text": record.answer_text or "",
+        "submission_mode": record.submission_mode,
+        "image_sent": record.submission_mode != "text_only",
+        "sent_text": record.sent_text if record.submission_mode == "text_only" else None,
+        "prompt_tokens": record.prompt_tokens,
+        "completion_tokens": record.completion_tokens,
+        "total_tokens": record.total_tokens,
+        "has_image": record.submission_mode != "text_only" and bool(record.image_bytes),
+    }
+
+
+_TEMP_UI_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Stealth Screenshots — Live View</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f1117;
+      --panel: #171a23;
+      --border: #282d3d;
+      --text: #e6e8ef;
+      --muted: #939ab0;
+      --accent: #6ea8fe;
+      --ok: #3fb950;
+      --warn: #d29922;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding: 12px 16px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .title { font-weight: 600; font-size: 16px; }
+    .meta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); }
+    .badge {
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #232838;
+      color: var(--text);
+    }
+    .badge.ok { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
+    .badge.warn { background: rgba(210, 153, 34, 0.16); color: var(--warn); }
+    .token-box { display: flex; align-items: center; gap: 6px; }
+    input[type="password"], input[type="text"] {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 9px;
+      font-size: 13px;
+      width: 140px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1.1fr 0.9fr;
+      gap: 16px;
+    }
+    @media (max-width: 960px) {
+      .grid { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-height: 220px;
+    }
+    .card h2 {
+      margin: 0;
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    pre {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+      line-height: 1.55;
+    }
+    .answer-text {
+      font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 16px;
+      line-height: 1.6;
+    }
+    .shot-wrap {
+      background: #090b10;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 180px;
+    }
+    .shot-wrap img {
+      max-width: 100%;
+      max-height: 420px;
+      border-radius: 4px;
+      display: block;
+    }
+    .empty { color: var(--muted); font-size: 13px; font-style: italic; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="title">Stealth Screenshots — Temporary Live GUI</div>
+      <div class="meta" id="meta">Waiting for data...</div>
+    </div>
+    <div class="meta">
+      <span class="badge" id="statusBadge">Connecting</span>
+      <label class="token-box">
+        Token:
+        <input id="tokenInput" type="password" placeholder="SERVER_TOKEN" />
+      </label>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>
+        <span>Latest Completed Answer</span>
+        <span id="answerId" class="badge"></span>
+      </h2>
+      <pre id="answerText" class="answer-text empty">No completed answer yet.</pre>
+    </section>
+
+    <div style="display:flex; flex-direction:column; gap:16px;">
+      <section class="card">
+        <h2>
+          <span>Screenshot</span>
+          <span id="modeBadge" class="badge"></span>
+        </h2>
+        <div class="shot-wrap">
+          <img id="shotImg" alt="Latest screenshot" style="display:none;" />
+          <span id="shotEmpty" class="empty">No screenshot yet.</span>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>
+          <span>Exact OCR Text Sent to LLM</span>
+          <span id="textHint" class="badge"></span>
+        </h2>
+        <pre id="sentText" class="empty">No text sent yet.</pre>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const tokenInput = document.getElementById("tokenInput");
+    const initialToken = params.get("token") || localStorage.getItem("ss_token") || "test";
+    tokenInput.value = initialToken;
+    tokenInput.addEventListener("input", () => {
+      localStorage.setItem("ss_token", tokenInput.value);
+    });
+
+    const statusBadge = document.getElementById("statusBadge");
+    const metaEl = document.getElementById("meta");
+    const answerIdEl = document.getElementById("answerId");
+    const answerTextEl = document.getElementById("answerText");
+    const modeBadgeEl = document.getElementById("modeBadge");
+    const shotImgEl = document.getElementById("shotImg");
+    const shotEmptyEl = document.getElementById("shotEmpty");
+    const textHintEl = document.getElementById("textHint");
+    const sentTextEl = document.getElementById("sentText");
+
+    let lastImageId = null;
+    let currentBlobUrl = null;
+
+    async function refresh() {
+      const token = tokenInput.value.trim();
+      const headers = token ? { Authorization: `Bearer ${token}` } : {};
+      try {
+        const res = await fetch("/ui/latest", { headers, cache: "no-store" });
+        if (res.status === 401 || res.status === 503) {
+          statusBadge.textContent = "Auth error (" + res.status + ")";
+          statusBadge.className = "badge warn";
+          return;
+        }
+        if (res.status === 404 || res.status === 204) {
+          statusBadge.textContent = res.status === 204 ? "Pending first answer..." : "Waiting for question";
+          statusBadge.className = "badge warn";
+          return;
+        }
+        if (!res.ok) {
+          statusBadge.textContent = "HTTP " + res.status;
+          statusBadge.className = "badge warn";
+          return;
+        }
+
+        const data = await res.json();
+        statusBadge.textContent = "Live (1s)";
+        statusBadge.className = "badge ok";
+
+        const latency = data.latency_ms != null ? `${Math.round(data.latency_ms)} ms` : "—";
+        const ts = data.completed_at ? new Date(data.completed_at).toLocaleTimeString() : "—";
+        const tokensSent = data.prompt_tokens != null ? `${data.prompt_tokens}` : "—";
+        const totalTok = data.total_tokens != null ? ` (total ${data.total_tokens})` : "";
+        const imgSentLabel = data.image_sent ? "Yes" : "No";
+        metaEl.textContent =
+          `Model: ${data.model} · Image sent: ${imgSentLabel} · Tokens sent: ${tokensSent}${totalTok} · Latency: ${latency} · Completed: ${ts}`;
+
+        answerIdEl.textContent = data.id;
+        answerTextEl.textContent = data.answer_text || "(empty)";
+        answerTextEl.classList.remove("empty");
+
+        const imageSent = Boolean(data.image_sent);
+        modeBadgeEl.textContent = imageSent
+          ? "Image sent to LLM: YES (vision)"
+          : "Image sent to LLM: NO (text-only fast-path)";
+        modeBadgeEl.className = imageSent ? "badge ok" : "badge warn";
+
+        if (!imageSent) {
+          textHintEl.textContent = "Sent to LLM";
+          sentTextEl.textContent = data.sent_text || "(empty)";
+          sentTextEl.classList.remove("empty");
+        } else {
+          textHintEl.textContent = "Not sent (vision mode)";
+          sentTextEl.textContent = "(None — image was sent to the LLM, no OCR text was sent.)";
+          sentTextEl.classList.add("empty");
+        }
+
+        if (data.has_image && data.id !== lastImageId) {
+          const imgRes = await fetch("/latest/image", { headers, cache: "no-store" });
+          if (imgRes.ok) {
+            const blob = await imgRes.blob();
+            if (currentBlobUrl) URL.revokeObjectURL(currentBlobUrl);
+            currentBlobUrl = URL.createObjectURL(blob);
+            shotImgEl.src = currentBlobUrl;
+            shotImgEl.style.display = "block";
+            shotEmptyEl.style.display = "none";
+            lastImageId = data.id;
+          }
+        } else if (!data.has_image) {
+          shotImgEl.style.display = "none";
+          shotEmptyEl.textContent = imageSent
+            ? "No screenshot available."
+            : "No image sent to LLM (text-only fast-path used).";
+          shotEmptyEl.style.display = "block";
+          lastImageId = null;
+        }
+      } catch (err) {
+        statusBadge.textContent = "Disconnected";
+        statusBadge.className = "badge warn";
+      }
+    }
+
+    refresh();
+    setInterval(refresh, 1000);
+  </script>
+</body>
+</html>
+"""
+
+
+@router.get("/ui", response_class=HTMLResponse, tags=["ui"])
+async def get_temp_ui() -> HTMLResponse:
+    """Serve a temporary live-updating GUI showing the latest answer, screenshot, and prompt text."""
+    return HTMLResponse(content=_TEMP_UI_HTML, headers=_LIVE_HEADERS)

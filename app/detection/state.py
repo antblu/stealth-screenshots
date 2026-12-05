@@ -16,7 +16,12 @@ from typing import Any
 import numpy as np
 
 from app.config import DetectionConfig
-from app.detection.classifier import QuestionClassification, classify_question, content_lines
+from app.detection.classifier import (
+    QuestionClassification,
+    classify_question,
+    content_lines,
+    has_visual_cue,
+)
 from app.detection.ocr import OcrEngine, OcrResult, create_ocr_engine, extract_ocr_details
 from app.detection.similarity import DuplicateDetector, normalize_text
 from app.detection.visual import (
@@ -72,8 +77,10 @@ class DetectionResult:
     is_continuation: bool = False
     continuation_conversation_id: str | None = None
     ocr_mean_score: float = 0.0
+    ocr_weighted_score: float = 0.0
     has_visual_figure: bool = False
     figure_area_ratio: float = 0.0
+    figure_detail: str = ""
     clean_text: str = ""
 
 
@@ -723,6 +730,9 @@ class QuestionDetector:
                 prompt_text=prompt_key,
                 prompt_is_interrogative=prompt_is_interrogative,
                 similarity_threshold=similarity_threshold,
+                allow_visual_override=(
+                    view.figure_result.has_figure or has_visual_cue(view.clean_text)
+                ),
             )
             is_continuation = False
             continuation_conversation_id: str | None = None
@@ -760,8 +770,14 @@ class QuestionDetector:
                             replay_answer_id=matched.answer_id,
                             replay_conversation_id=matched.conversation_id,
                             ocr_mean_score=view.ocr_result.mean_score,
+                            ocr_weighted_score=(
+                                view.ocr_result.weighted_score
+                                if view.ocr_result.weighted_score is not None
+                                else view.ocr_result.mean_score
+                            ),
                             has_visual_figure=view.figure_result.has_figure,
                             figure_area_ratio=view.figure_result.figure_area_ratio,
+                            figure_detail=view.figure_result.detail,
                             clean_text=view.clean_text,
                         )
                 elif self._is_scroll_continuation_locked(view, now):
@@ -798,8 +814,14 @@ class QuestionDetector:
                         dedup_similarity=match.similarity,
                         dedup_phash_distance=match.phash_distance,
                         ocr_mean_score=view.ocr_result.mean_score,
+                        ocr_weighted_score=(
+                            view.ocr_result.weighted_score
+                            if view.ocr_result.weighted_score is not None
+                            else view.ocr_result.mean_score
+                        ),
                         has_visual_figure=view.figure_result.has_figure,
                         figure_area_ratio=view.figure_result.figure_area_ratio,
+                        figure_detail=view.figure_result.detail,
                         clean_text=view.clean_text,
                     )
 
@@ -856,7 +878,13 @@ class QuestionDetector:
             is_continuation=is_continuation,
             continuation_conversation_id=continuation_conversation_id,
             ocr_mean_score=view.ocr_result.mean_score,
+            ocr_weighted_score=(
+                view.ocr_result.weighted_score
+                if view.ocr_result.weighted_score is not None
+                else view.ocr_result.mean_score
+            ),
             has_visual_figure=view.figure_result.has_figure,
             figure_area_ratio=view.figure_result.figure_area_ratio,
+            figure_detail=view.figure_result.detail,
             clean_text=view.clean_text,
         )

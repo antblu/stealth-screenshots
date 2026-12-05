@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from app.detection.classifier import sanitize_ocr_text_for_llm
 from app.detection.state import DetectionResult, QuestionDetector
 from app.llm.client import ChatView, LLMClientError, LLMRequestSuperseded, MultimodalLLMClient
 from app.metrics import MetricsRegistry
@@ -41,6 +42,7 @@ def _format_decision_log(
     upload_width: int | None,
     upload_height: int | None,
     payload_size_bytes: int | None,
+    vision_reason: str | None = None,
 ) -> str:
     settle = f"{settle_elapsed_ms:.0f}" if settle_elapsed_ms is not None else "na"
     smode = settle_mode or "na"
@@ -54,10 +56,11 @@ def _format_decision_log(
         else "na"
     )
     nbytes = str(payload_size_bytes) if payload_size_bytes is not None else "0"
+    vreason = vision_reason or "none"
     return (
         f"frame={frame_id} decision={decision} mode={mode} settle_ms={settle} settle_mode={smode} "
         f"ocr={ocr} conf={confidence:.2f} signals={signals} dedup_sim={sim} "
-        f"phash_dist={pdist} size={dims} bytes={nbytes}"
+        f"phash_dist={pdist} size={dims} bytes={nbytes} vision_reason={vreason}"
     )
 
 
@@ -90,6 +93,7 @@ class SubmissionItem:
     is_continuation: bool = False
     mode: str = "vision"
     text_only_content: str | None = None
+    vision_reason: str | None = None
 
 
 class ProcessingWorker:
@@ -198,6 +202,7 @@ class ProcessingWorker:
                 upload_width=None if item.mode == "text_only" else item.upload_width,
                 upload_height=None if item.mode == "text_only" else item.upload_height,
                 payload_size_bytes=nbytes,
+                vision_reason=item.vision_reason,
             )
         )
 
@@ -265,6 +270,12 @@ class ProcessingWorker:
                         media_type=item.media_type,
                         answer_text=llm_response.text,
                     )
+            self._repository.set_usage(
+                item.record_id,
+                prompt_tokens=llm_response.prompt_tokens,
+                completion_tokens=llm_response.completion_tokens,
+                total_tokens=llm_response.total_tokens,
+            )
             self._repository.mark_completed(
                 item.record_id,
                 answer_text=llm_response.text,
@@ -347,6 +358,13 @@ class ProcessingWorker:
         return prior_views
 
     async def _dispatch_item(self, item: SubmissionItem) -> None:
+        self._repository.set_submission_payload(
+            item.record_id,
+            image_bytes=item.payload_bytes,
+            image_media_type=item.media_type,
+            submission_mode=item.mode,
+            sent_text=item.text_only_content,
+        )
         if self._latest_submission is not None:
             self._latest_submission.superseded.set()
         self._latest_submission = item
@@ -398,6 +416,7 @@ class ProcessingWorker:
             classifier_reasons=("manual_force",),
             upload_width=upload_w,
             upload_height=upload_h,
+            vision_reason="manual_override",
         )
         await self._dispatch_item(item)
         return self._repository.get_by_id(record.id) or record
@@ -435,6 +454,7 @@ class ProcessingWorker:
             upload_height=upload_h,
             image_detail="high",
             model_override=resolved_model if model else None,
+            vision_reason="manual_override",
         )
         await self._dispatch_item(item)
         return self._repository.get_by_id(record.id) or record
@@ -481,6 +501,7 @@ class ProcessingWorker:
             upload_height=upload_h,
             prior_views=prior_views,
             is_continuation=True,
+            vision_reason="manual_override",
         )
         await self._dispatch_item(item)
         return self._repository.get_by_id(record.id) or record
@@ -577,18 +598,23 @@ class ProcessingWorker:
             if (result.is_continuation and target_conv_id)
             else ()
         )
-        use_text_only = (
-            not result.is_continuation
-            and not existing_views
-            and self._llm_client.text_only_allowed(
+        if result.is_continuation:
+            use_text_only = False
+            vision_reason: str | None = "scroll_continuation"
+        elif existing_views:
+            use_text_only = False
+            vision_reason = "multi_view_conversation"
+        else:
+            ocr_score = result.ocr_weighted_score or result.ocr_mean_score
+            use_text_only, vision_reason = self._llm_client.evaluate_text_only_route(
                 result.raw_text,
                 has_visual_figure=result.has_visual_figure,
-                ocr_mean_score=result.ocr_mean_score,
+                ocr_score=ocr_score,
+                figure_detail=result.figure_detail,
             )
-        )
         mode = "text_only" if use_text_only else "vision"
         selected_model = self._llm_client.select_model(mode=mode)
-        clean_text = result.clean_text or result.raw_text
+        clean_text = sanitize_ocr_text_for_llm(result.clean_text or result.raw_text)
 
         record = self._repository.create_pending(
             frame_id=frame_id,
@@ -637,5 +663,6 @@ class ProcessingWorker:
             is_continuation=result.is_continuation,
             mode=mode,
             text_only_content=clean_text if mode == "text_only" else None,
+            vision_reason=None if mode == "text_only" else vision_reason,
         )
         await self._dispatch_item(item)

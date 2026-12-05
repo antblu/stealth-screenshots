@@ -14,9 +14,10 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from app.config import DetectionConfig, LLMConfig, load_config
+from app.detection.classifier import evaluate_text_only_safety
 from app.detection.ocr import RapidOcrEngine
 from app.detection.state import QuestionDetector
-from app.detection.visual import decode_jpeg
+from app.detection.visual import decode_jpeg, detect_content_bounds
 from app.llm.client import MultimodalLLMClient
 from app.metrics import MetricsRegistry
 from app.processing.worker import ProcessingWorker
@@ -159,7 +160,12 @@ async def test_exam_matrix_formats_and_layouts(
 ) -> None:
     """Verify question formats (light & dark) and fullscreen/sidebar layouts end to end."""
     det_cfg = _load_prod_detection_config(monkeypatch, settle_seconds=0.0, stability_frames=1)
-    llm_cfg = LLMConfig(endpoint="https://llm.example.com/v1/chat/completions", model="test", max_retries=0)
+    llm_cfg = LLMConfig(
+        endpoint="https://llm.example.com/v1/chat/completions",
+        model="test",
+        max_retries=0,
+        text_only_min_ocr_score=0.84,
+    )
     records: list[MatrixRecord] = []
 
     async def eval_single(name: str, frame: bytes, *, expected_send: bool) -> tuple[MatrixRecord, bytes | None]:
@@ -171,22 +177,43 @@ async def test_exam_matrix_formats_and_layouts(
         payload_bytes: bytes | None = None
         if res.should_process:
             payload_bytes = res.cropped_jpeg_bytes or frame
+            use_text_only, vision_reason = evaluate_text_only_safety(
+                res.raw_text,
+                has_visual_figure=res.has_visual_figure,
+                ocr_score=res.ocr_weighted_score or res.ocr_mean_score,
+                min_ocr_score=llm_cfg.text_only_min_ocr_score,
+                figure_detail=res.figure_detail,
+            )
             async with MultimodalLLMClient(llm_cfg, "Answer.", transport=httpx.MockTransport(handler)) as client:
-                await client.answer_question(payload_bytes, image_media_type=res.upload_media_type)
+                await client.answer_question(
+                    payload_bytes,
+                    image_media_type=res.upload_media_type,
+                    text_only_content=(res.clean_text or res.raw_text) if use_text_only else None,
+                )
             crop_info = f"{res.upload_width}x{res.upload_height} ({len(payload_bytes)/1024:.1f}KB)"
         else:
+            use_text_only = False
+            vision_reason = None
             crop_info = "none (0.0KB)"
         passed = res.should_process == expected_send
         if name in ("1a_colon_mcq_light", "1c_true_false_light") and res.has_visual_figure:
             passed = False
+        if name == "9a_text_only_false_pos_phrases" and res.should_process:
+            if not use_text_only or res.has_visual_figure:
+                passed = False
         if name == "1e_math_symbolic" and res.should_process:
             assert res.upload_width is not None and res.upload_height is not None
             if (res.upload_width * res.upload_height) >= (1280 * 720):
                 passed = False
+            if use_text_only or vision_reason != "math_code(symbolic_math)":
+                passed = False
+        if name == "1f_code_cli_output" and res.should_process:
+            if use_text_only or vision_reason != "math_code(multiline_code)":
+                passed = False
         rec = MatrixRecord(
             scenario=name,
             expected="SEND" if expected_send else "SKIP",
-            actual=f"{'SEND' if res.should_process else 'SKIP'} ({res.reason})",
+            actual=f"{'SEND' if res.should_process else 'SKIP'} ({res.reason}{'/' + ('text_only' if use_text_only else str(vision_reason)) if res.should_process else ''})",
             ocr_summary=f"conf={res.confidence:.2f} {res.raw_text.replace(chr(10), ' | ')[:42]}",
             crop_info=crop_info,
             passed=passed,
@@ -204,6 +231,18 @@ async def test_exam_matrix_formats_and_layouts(
         ("1g_fill_blank_colon", ["Capital of France: ____"], False, True),
         ("1h_choices_only_scroll", ["A. First option text", "B. Second option text", "C. Third option text", "D. Fourth option text"], False, False),
         ("1i_feedback_review_screen", ["Incorrect! Explanation: ARP maps IPv4 to MAC.", "Question 2: What is the primary function of ARP?"], False, False),
+        (
+            "9a_text_only_false_pos_phrases",
+            [
+                "Question 7: Which of the options below uses TCP/IP on 10.0.0.1/24?",
+                "A. ARP maps IP to MAC in the routing table (50% load)",
+                "B. Docker image with 24-bit mask on port 443 (RFC 1918)",
+                "C. All of the above",
+                "D. None of the above",
+            ],
+            False,
+            True,
+        ),
     ]
     for name, lines, dark, expected_send in format_cases:
         frame = _render_ui_frame(lines, dark=dark)
@@ -253,6 +292,141 @@ async def test_exam_matrix_formats_and_layouts(
         assert (lc_decoded.shape[1] * lc_decoded.shape[0]) < (1280 * 720)
     records.append(lc_rec)
 
+    # 3c. Windowed Chrome with tabs + URL bar + bookmarks bar (~125px) + taskbar (~54px)
+    bm_img = Image.new("RGB", (1920, 1080), (255, 255, 255))
+    bdraw = ImageDraw.Draw(bm_img)
+    # Tab bar (0..40), 1px hairline border (40..41), URL bar (42..86), 1px border (86..87), Bookmarks bar (87..125)
+    bdraw.rectangle([0, 0, 1920, 40], fill=(222, 225, 230))
+    bdraw.text((24, 10), "Chrome Tab - Exam", fill=(30, 32, 36), font=ImageFont.load_default(size=18))
+    bdraw.rectangle([0, 42, 1920, 86], fill=(241, 243, 244))
+    bdraw.text((24, 54), "https://exam.example.com/quiz", fill=(40, 44, 52), font=ImageFont.load_default(size=18))
+    bdraw.rectangle([0, 87, 1920, 125], fill=(232, 234, 237))
+    bdraw.text((24, 96), "Bookmarks: Algebra | Calculus | Notes", fill=(40, 44, 52), font=ImageFont.load_default(size=18))
+    # Windows 11 taskbar (1026..1080 = 54px)
+    bdraw.rectangle([0, 1026, 1920, 1080], fill=(32, 36, 44))
+    bdraw.text((24, 1044), "Start   Search   Taskbar 12:05 PM", fill=(235, 238, 244), font=ImageFont.load_default(size=18))
+    # Place question text close enough to both edges so unclamped 0.04 padding (43px) would re-enter chrome
+    bdraw.text((160, 148), "Question 9: What is the derivative of sin(x)?", fill=(20, 22, 25), font=ImageFont.load_default(size=28))
+    bdraw.text((160, 196), "A) cos(x)   B) -cos(x)   C) sin(x)   D) -sin(x)", fill=(20, 22, 25), font=ImageFont.load_default(size=28))
+    bdraw.text((160, 992), "Note: Choose the single best option.", fill=(20, 22, 25), font=ImageFont.load_default(size=24))
+    bbuf = io.BytesIO()
+    bm_img.save(bbuf, format="JPEG", quality=90)
+    bm_bytes = bbuf.getvalue()
+    bm_rec, bm_up = await eval_single("3c_chrome_tabs_url_bookmarks_taskbar", bm_bytes, expected_send=True)
+    if bm_up is not None:
+        bm_decoded = decode_jpeg(bm_up)
+        assert bm_decoded is not None
+        bm_bounds = detect_content_bounds(
+            decode_jpeg(bm_bytes),
+            padding=0.04,
+            chrome_regions=det_cfg.ignore_regions,
+        )
+        bm_ocr = shared_rapidocr.extract_text(bm_decoded).lower()
+        no_chrome_ocr = not any(w in bm_ocr for w in ("bookmarks", "taskbar", "chrome tab", "exam.example"))
+        has_q = "derivative" in bm_ocr and "cos" in bm_ocr
+        # Top and bottom edges of uploaded crop must be clean white page, zero dark/grey bar pixels
+        top_edge_clean = float(bm_decoded[:4, :, :].mean()) > 245.0
+        bot_edge_clean = float(bm_decoded[-4:, :, :].mean()) > 245.0
+        clamped_ok = bm_bounds is not None and bm_bounds[1] >= (125.0 / 1080.0) and bm_bounds[3] <= (1026.0 / 1080.0)
+        bm_rec.passed = bm_rec.passed and no_chrome_ocr and has_q and top_edge_clean and bot_edge_clean and clamped_ok
+        if not bm_rec.passed:
+            bm_rec.actual += f" [no_chrome={no_chrome_ocr} has_q={has_q} top={top_edge_clean} bot={bot_edge_clean} clamp={clamped_ok}]"
+    records.append(bm_rec)
+
+    # 3d. Windowed Chrome without bookmarks bar (~86px top chrome) with header near y=0.10
+    nb_img = Image.new("RGB", (1920, 1080), (255, 255, 255))
+    ndraw = ImageDraw.Draw(nb_img)
+    ndraw.rectangle([0, 0, 1920, 40], fill=(222, 225, 230))
+    ndraw.text((24, 10), "Chrome Tab - Exam", fill=(30, 32, 36), font=ImageFont.load_default(size=18))
+    ndraw.rectangle([0, 41, 1920, 86], fill=(241, 243, 244))
+    ndraw.text((24, 54), "https://exam.example.com/quiz", fill=(40, 44, 52), font=ImageFont.load_default(size=18))
+    ndraw.rectangle([0, 1032, 1920, 1080], fill=(32, 36, 44))
+    ndraw.text((24, 1046), "Start   Search   Taskbar 12:05 PM", fill=(235, 238, 244), font=ImageFont.load_default(size=18))
+    ndraw.text((160, 108), "Question 10: Compute the integral of 2x dx?", fill=(20, 22, 25), font=ImageFont.load_default(size=28))
+    ndraw.text((160, 160), "A) x^2 + C   B) 2x + C   C) x + C   D) 2", fill=(20, 22, 25), font=ImageFont.load_default(size=28))
+    nbuf = io.BytesIO()
+    nb_img.save(nbuf, format="JPEG", quality=90)
+    nb_bytes = nbuf.getvalue()
+    nb_rec, nb_up = await eval_single("3d_chrome_no_bookmarks_header_y10", nb_bytes, expected_send=True)
+    if nb_up is not None:
+        nb_decoded = decode_jpeg(nb_up)
+        assert nb_decoded is not None
+        nb_ocr = shared_rapidocr.extract_text(nb_decoded).lower()
+        has_header = "question 10" in nb_ocr and "integral" in nb_ocr
+        no_chrome_ocr = not any(w in nb_ocr for w in ("chrome tab", "taskbar", "exam.example"))
+        top_edge_clean = float(nb_decoded[:4, :, :].mean()) > 245.0
+        bot_edge_clean = float(nb_decoded[-4:, :, :].mean()) > 245.0
+        nb_rec.passed = nb_rec.passed and has_header and no_chrome_ocr and top_edge_clean and bot_edge_clean
+        if not nb_rec.passed:
+            nb_rec.actual += f" [header={has_header} no_chrome={no_chrome_ocr} top={top_edge_clean} bot={bot_edge_clean}]"
+    records.append(nb_rec)
+
+    # 3e. Dense windowed page (area_ratio > 0.92) must still strip top/bottom chrome
+    dense_img = Image.new("RGB", (1920, 1080), (255, 255, 255))
+    ddraw = ImageDraw.Draw(dense_img)
+    ddraw.rectangle([0, 0, 1920, 32], fill=(222, 225, 230))
+    ddraw.text((24, 6), "Chrome Compact Tab", fill=(30, 32, 36), font=ImageFont.load_default(size=18))
+    ddraw.rectangle([0, 1048, 1920, 1080], fill=(32, 36, 44))
+    ddraw.text((24, 1056), "Taskbar 12:05 PM", fill=(235, 238, 244), font=ImageFont.load_default(size=16))
+    # Fill viewport from x=12..1908 and y=38..1042 so morphological close yields area_ratio > 0.92
+    ddraw.rectangle([12, 38, 1908, 1042], outline=(120, 130, 145), width=2)
+    dfont = ImageFont.load_default(size=24)
+    for row_idx, ry in enumerate(range(46, 1020, 48)):
+        line = (
+            f"Question {row_idx + 11}: Which protocol operates at Layer 3 of the OSI model and routes IP packets across networks?"
+            if row_idx == 0
+            else f"Exhibit line {row_idx}: A) IP   B) TCP   C) ARP   D) Ethernet   [Reference specification data block #{row_idx:02d}]"
+        )
+        ddraw.text((20, ry), line, fill=(20, 22, 25), font=dfont)
+        ddraw.text((1640, ry), f"[Col2 #{row_idx:02d}: 100%]", fill=(20, 22, 25), font=dfont)
+    dbuf = io.BytesIO()
+    dense_img.save(dbuf, format="JPEG", quality=90)
+    dense_bytes = dbuf.getvalue()
+    dense_bounds = detect_content_bounds(
+        decode_jpeg(dense_bytes),
+        padding=0.04,
+        chrome_regions=det_cfg.ignore_regions,
+    )
+    dense_rec, dense_up = await eval_single("3e_dense_windowed_page_fallback", dense_bytes, expected_send=True)
+    if dense_up is not None:
+        dense_decoded = decode_jpeg(dense_up)
+        assert dense_decoded is not None
+        dense_h, dense_w = dense_decoded.shape[:2]
+        dense_ocr = shared_rapidocr.extract_text(dense_decoded).lower()
+        stripped_size = dense_w == 1280 and dense_h < 720
+        bounds_ok = dense_bounds is not None and dense_bounds[1] >= (32.0 / 1080.0) and dense_bounds[3] <= (1048.0 / 1080.0)
+        no_chrome_ocr = "chrome compact" not in dense_ocr and "taskbar" not in dense_ocr
+        top_edge_clean = float(dense_decoded[:2, :, :].mean()) > 235.0
+        bot_edge_clean = float(dense_decoded[-2:, :, :].mean()) > 235.0
+        dense_rec.passed = dense_rec.passed and stripped_size and bounds_ok and no_chrome_ocr and top_edge_clean and bot_edge_clean
+        if not dense_rec.passed:
+            dense_rec.actual += f" [size={dense_w}x{dense_h} bounds={dense_bounds} no_chrome={no_chrome_ocr} top={top_edge_clean} bot={bot_edge_clean}]"
+    records.append(dense_rec)
+
+    # 9b. Realistic web-styled MCQ (bordered option cards, radio buttons, progress bar, Next button) -> text_only
+    web_img = Image.new("RGB", (1920, 1080), (248, 249, 252))
+    wdraw = ImageDraw.Draw(web_img)
+    wdraw.rectangle([0, 0, 1920, 80], fill=(222, 225, 230))
+    wdraw.rectangle([0, 1032, 1920, 1080], fill=(32, 36, 44))
+    wdraw.rectangle([200, 110, 1720, 124], fill=(220, 224, 232))
+    wdraw.rectangle([200, 110, 860, 124], fill=(59, 130, 246))
+    wfont = ImageFont.load_default(size=28)
+    wdraw.text((220, 165), "Question 12: Which protocol resolves an IPv4 address to a MAC address?", fill=(22, 24, 28), font=wfont)
+    for idx, opt in enumerate(("A. ARP", "B. DNS", "C. DHCP", "D. ICMP")):
+        oy1 = 230 + idx * 96
+        oy2 = oy1 + 72
+        wdraw.rectangle([220, oy1, 960, oy2], fill=(255, 255, 255), outline=(200, 208, 220), width=2)
+        wdraw.ellipse([246, oy1 + 24, 270, oy1 + 48], outline=(120, 130, 145), width=2)
+        wdraw.text((292, oy1 + 20), opt, fill=(22, 24, 28), font=wfont)
+    wdraw.rectangle([780, 640, 960, 700], fill=(37, 99, 235))
+    wdraw.text((838, 654), "Next", fill=(255, 255, 255), font=wfont)
+    wbuf = io.BytesIO()
+    web_img.save(wbuf, format="JPEG", quality=90)
+    web_rec, _ = await eval_single("9b_web_ui_mcq_text_only", wbuf.getvalue(), expected_send=True)
+    if "/text_only" not in web_rec.actual:
+        web_rec.passed = False
+    records.append(web_rec)
+
     _print_records(records)
     failures = [r.scenario for r in records if not r.passed]
     assert not failures, f"Failed matrix scenarios: {failures}"
@@ -266,11 +440,11 @@ async def test_exam_matrix_behaviors_and_faults(
     det_cfg = _load_prod_detection_config(monkeypatch, settle_seconds=0.0, stability_frames=1)
     records: list[MatrixRecord] = []
 
-    # 3. Moving countdown timer in 3 different corners
+    # 3. Moving countdown timer in 3 different corners (inside page viewport, outside 0.13/0.94 chrome bands)
     for corner_name, coords in (
-        ("top_right", (1680, 120)),
+        ("top_right", (1680, 155)),
         ("bottom_left", (80, 930)),
-        ("top_center", (910, 110)),
+        ("top_center", (910, 150)),
     ):
         now = 100.0
         base = _render_ui_frame(["Question 1: Find the derivative of x^2."], timer=(coords, "10:00"))
