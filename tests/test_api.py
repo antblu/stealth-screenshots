@@ -100,9 +100,11 @@ async def test_latest_endpoints_serve_most_recent_nonempty_completed_output() ->
         assert (await client.get("/latest", headers=headers)).status_code == 404
 
         first = repo.create_pending(frame_id=1, ocr_text="Question 6?", confidence=0.9, model=cfg.llm.model)
+        repo.update_partial_answer(first.id, answer_text="1. Inspect")
         pending = await client.get("/latest", headers=headers)
         assert pending.status_code == 202
         assert pending.json()["id"] == first.id
+        assert pending.json()["answer_text"] is None
         for path in ("/", "/latest/text"):
             text = await client.get(path, headers=headers)
             assert text.status_code == 204 and text.content == b""
@@ -133,6 +135,16 @@ async def test_latest_endpoints_serve_most_recent_nonempty_completed_output() ->
         assert (await client.get("/", headers=headers)).text == "7. Oxygen"
         assert (await client.get("/latest/text", headers=headers)).text == "7. Oxygen"
         assert (await client.get("/latest", headers=headers)).json()["id"] == newest.id
+
+        finished = repo.create_pending(frame_id=5, ocr_text="Grow /data", confidence=0.9, model=cfg.llm.model)
+        repo.mark_completed(finished.id, answer_text=None, latency_ms=500)
+        for path in ("/", "/latest/text"):
+            cleared = await client.get(path, headers=headers)
+            assert cleared.status_code == 204 and cleared.content == b""
+        latest = await client.get("/latest", headers=headers)
+        assert latest.json()["id"] == finished.id
+        assert latest.json()["status"] == "completed" and latest.json()["answer_text"] is None
+        assert (await client.get("/ui/latest", headers=headers)).json()["answer_text"] == ""
 
 
 @pytest.mark.asyncio

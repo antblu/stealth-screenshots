@@ -582,6 +582,7 @@ async def test_failed_llm_upload_releases_dedup_reservation_and_retries() -> Non
 @pytest.mark.asyncio
 async def test_superseded_upload_releases_dedup_reservation() -> None:
     cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.llm.stream = True
     q0 = make_question_jpeg(["Question 0: What is 1 + 1?"], bg_color=(255, 255, 255))
     q1 = make_question_jpeg(["Question 1: What is 2 + 2?"], bg_color=(230, 235, 240))
     q2 = make_question_jpeg(["Question 2: What is 3 + 3?"], bg_color=(200, 210, 220))
@@ -598,14 +599,24 @@ async def test_superseded_upload_releases_dedup_reservation() -> None:
     first_started = asyncio.Event()
     release_first = asyncio.Event()
     sent: list[bytes] = []
+    repository = InMemoryQuestionRepository()
+    events = repository.subscribe()
 
-    async def handler(request: httpx.Request) -> httpx.Response:
+    class SlowAnswer(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"first"}}]}\n\n'
+            first_started.set()
+            await release_first.wait()
+            yield b'data: {"choices":[{"delta":{"content":" complete"},"finish_reason":"stop"}]}\n\n'
+
+    def handler(request: httpx.Request) -> httpx.Response:
         img_url = json.loads(request.content)["messages"][1]["content"][0]["image_url"]["url"]
         payload = base64.b64decode(img_url.split(",", 1)[1])
         sent.append(payload)
         if len(sent) == 1:
-            first_started.set()
-            await release_first.wait()
+            return httpx.Response(
+                200, headers={"Content-Type": "text/event-stream"}, stream=SlowAnswer()
+            )
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     async with MultimodalLLMClient(
@@ -616,7 +627,7 @@ async def test_superseded_upload_releases_dedup_reservation() -> None:
             buffer=BoundedFrameBuffer(),
             detector=detector,
             llm_client=client,
-            repository=InMemoryQuestionRepository(),
+            repository=repository,
             metrics=MetricsRegistry(),
             model_name=cfg.llm.model,
         )
@@ -629,6 +640,9 @@ async def test_superseded_upload_releases_dedup_reservation() -> None:
             await worker.process_one(2, q1)
             await worker.process_one(3, q2)
             assert worker._metrics.submissions_superseded == 1
+            first = repository.get_by_id("q-000001")
+            assert first is not None and first.status == "pending" and first.answer_text is None
+            assert sent == [q0]
 
             release_first.set()
             for _ in range(50):
@@ -636,6 +650,10 @@ async def test_superseded_upload_releases_dedup_reservation() -> None:
                     break
                 await asyncio.sleep(0.02)
             assert sent == [q0, q2]
+            assert first.status == "completed"
+            assert first.answer_text == "first complete"
+            while not events.empty():
+                assert events.get_nowait()["event"] != "answer_delta"
 
             # Revisiting Q1 must trigger because Q1 was displaced (never committed)
             await worker.process_one(4, q1)
@@ -777,16 +795,20 @@ async def test_scroll_continuation_attaches_prior_views_to_active_conversation()
         ["Settings", "1) Home", "2) Display", "3) Audio"],
         bg_color=(190, 200, 210),
     )
+    new_question = "Air pressure is measured with what instrument?"
+    new_jpg = make_question_jpeg([new_question], bg_color=(160, 160, 165))
     img_top = decode_jpeg(q_top)
     img_choices = decode_jpeg(q_choices)
     img_settings = decode_jpeg(settings_jpg)
-    assert img_top is not None and img_choices is not None and img_settings is not None
+    img_new = decode_jpeg(new_jpg)
+    assert all(img is not None for img in (img_top, img_choices, img_settings, img_new))
 
     ocr = FakeOcrEngine(
         mapping={
             int(img_top.mean()): "Question 4: Calculate the net force shown.",
             int(img_choices.mean()): "A. 10 N\nB. 20 N\nC. 30 N\nD. 40 N",
             int(img_settings.mean()): "Settings\n1) Home\n2) Display\n3) Audio",
+            int(img_new.mean()): new_question,
         }
     )
 
@@ -846,6 +868,22 @@ async def test_scroll_continuation_attaches_prior_views_to_active_conversation()
         msgs = captured_payloads[1]["messages"]
         assert len(msgs) == 4  # system, user(view1), assistant(ans1), user(view2)
         assert msgs[2] == {"role": "assistant", "content": "Need choices."}
+
+        for _ in range(5):
+            attached = await worker.attach_view()
+            assert attached.conversation_id == rec1.conversation_id
+        messages = captured_payloads[-1]["messages"]
+        images = [part for msg in messages if msg["role"] == "user" for part in msg["content"]]
+        assert len(images) == 3
+        assert all(base64.b64decode(part["image_url"]["url"].split(",", 1)[1]) == q_choices for part in images)
+
+        # A weak unnumbered stem within the scroll window starts a fresh conversation.
+        now = 106.0
+        await worker.process_one(4, new_jpg)
+        latest = repo.get_latest_completed()
+        assert latest is not None and latest.conversation_id != rec1.conversation_id
+        assert latest.frame_id == 4
+        assert [msg["role"] for msg in captured_payloads[-1]["messages"]] == ["system", "user"]
 
 
 @pytest.mark.asyncio

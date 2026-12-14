@@ -163,6 +163,7 @@ class DetectionConfig(BaseModel):
     stability_check: bool = True
     deduplication: bool = True
     phash_threshold: int = Field(default=4, ge=0, le=64)
+    near_identical_phash_threshold: int = Field(default=4, ge=0, le=64)
     visual_change_phash_threshold: int = Field(default=10, ge=0, le=64)
     ssim_threshold: float = Field(default=0.985, ge=0.0, le=1.0)
     stability_frames: int = Field(default=4, ge=1, le=20)

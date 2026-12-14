@@ -560,39 +560,14 @@ def detect_visual_figure(
             edges[by1:by2, bx1:bx2] = 0
             ocr_rects.append(rect)
 
-    if int(np.count_nonzero(fg_mask)) < 100:
+    if int(np.count_nonzero(edges)) < 80 or int(np.count_nonzero(fg_mask)) < 100:
         return VisualFigureResult(has_figure=False, figure_area_ratio=0.0, max_contour_dims=(0, 0))
 
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    closed = cv2.morphologyEx(fg_mask, cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    closed_edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(closed_edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    union_mask = np.zeros((h, w), dtype=np.uint8)
-    max_dims = (0, 0)
-    max_box_area = 0
-    best_edge_density = 0.0
-    for contour in contours:
-        cx, cy, cw, ch = cv2.boundingRect(contour)
-        box_area = cw * ch
-        if cw < 40 or ch < 40 or box_area < 2500:
-            continue
-        aspect = cw / float(ch)
-        if aspect > 8.0 or aspect < 0.125:
-            continue
-        # Ignore small edge-hugging UI icons/logos near top or bottom crop borders.
-        if cw < 100 and ch < 100 and (cy <= 16 or (cy + ch) >= (h - 16)):
-            continue
-        ink_pixels = int(np.count_nonzero(fg_mask[cy : cy + ch, cx : cx + cw]))
-        if ink_pixels < 100:
-            continue
-        # Ignore outer card/panel rectangle borders enclosing mostly empty space.
-        if cw > 0.75 * w and ch > 0.75 * h and (ink_pixels / float(box_area)) < 0.02:
-            continue
-        # Ignore full-width header/footer chrome strips touching top or bottom edges.
-        if cw >= 0.90 * w and ch <= 0.30 * h and (cy <= 2 or (cy + ch) >= (h - 2)):
-            continue
-
-        encloses_ocr = False
+    def _encloses_ocr_box(cx: int, cy: int, cw: int, ch: int) -> bool:
         for bx1, by1, bx2, by2 in ocr_rects:
             ix1 = max(cx, bx1)
             iy1 = max(cy, by1)
@@ -601,30 +576,85 @@ def detect_visual_figure(
             if ix2 > ix1 and iy2 > iy1:
                 ocr_area = max(1, (bx2 - bx1) * (by2 - by1))
                 if ((ix2 - ix1) * (iy2 - iy1)) >= 0.5 * ocr_area:
-                    encloses_ocr = True
-                    break
+                    return True
+        return False
 
+    def _evaluate_candidate(
+        cx: int, cy: int, cw: int, ch: int
+    ) -> tuple[bool, bool, float]:
+        """Return ``(accepted, encloses_ocr, interior_edge_density)`` for a bounding box."""
+        box_area = cw * ch
+        if cw < 40 or ch < 40 or box_area < 2500:
+            return False, False, 0.0
+        aspect = cw / float(ch)
+        if aspect > 8.0 or aspect < 0.125:
+            return False, False, 0.0
+        if cw < 100 and ch < 100 and (cy <= 16 or (cy + ch) >= (h - 16)):
+            return False, False, 0.0
+        ink_pixels = int(np.count_nonzero(fg_mask[cy : cy + ch, cx : cx + cw]))
+        if ink_pixels < 100:
+            return False, False, 0.0
+        if cw > 0.75 * w and ch > 0.75 * h and (ink_pixels / float(box_area)) < 0.02:
+            return False, False, 0.0
+        if cw >= 0.90 * w and ch <= 0.30 * h and (cy <= 2 or (cy + ch) >= (h - 2)):
+            return False, False, 0.0
+
+        encloses_ocr = _encloses_ocr_box(cx, cy, cw, ch)
         inset = min(7, max(4, min(cw, ch) // 6))
-        ix1 = cx + inset
-        iy1 = cy + inset
-        ix2 = cx + cw - inset
-        iy2 = cy + ch - inset
+        ix1, iy1 = cx + inset, cy + inset
+        ix2, iy2 = cx + cw - inset, cy + ch - inset
         if ix2 <= ix1 or iy2 <= iy1:
-            continue
+            return False, encloses_ocr, 0.0
         interior_area = (ix2 - ix1) * (iy2 - iy1)
         interior_edge_count = int(np.count_nonzero(edges[iy1:iy2, ix1:ix2]))
         interior_ink = int(np.count_nonzero(fg_mask[iy1:iy2, ix1:ix2]))
         interior_edge_density = interior_edge_count / float(interior_area)
+        # Secondary safety guard against full-viewport card/page wrapper contours.
+        if cw > 0.85 * w and ch > 0.85 * h and interior_edge_density <= 0.025:
+            return False, encloses_ocr, interior_edge_density
         min_edges = 180 if encloses_ocr else 120
         min_ink = 180 if encloses_ocr else 100
         min_density = 0.006 if encloses_ocr else 0.003
-        if (
-            interior_edge_count < min_edges
-            or interior_ink < min_ink
-            or interior_edge_density < min_density
-        ):
-            continue
+        accepted = (
+            interior_edge_count >= min_edges
+            and interior_ink >= min_ink
+            and interior_edge_density >= min_density
+        )
+        return accepted, encloses_ocr, interior_edge_density
 
+    candidate_boxes: list[tuple[int, int, int, int]] = []
+    for contour in contours:
+        cx, cy, cw, ch = cv2.boundingRect(contour)
+        if cw > 0.70 * w and ch > 0.55 * h:
+            inset_x = min(12, max(6, cw // 40))
+            inset_y = min(12, max(6, ch // 40))
+            if (cw - 2 * inset_x) >= 40 and (ch - 2 * inset_y) >= 40:
+                sub_roi = closed_edges[
+                    cy + inset_y : cy + ch - inset_y,
+                    cx + inset_x : cx + cw - inset_x,
+                ]
+                sub_contours, _ = cv2.findContours(
+                    sub_roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                )
+                sub_boxes: list[tuple[int, int, int, int]] = []
+                for sub in sub_contours:
+                    sx, sy, sw, sh = cv2.boundingRect(sub)
+                    if sw >= 40 and sh >= 40:
+                        sub_boxes.append((cx + inset_x + sx, cy + inset_y + sy, sw, sh))
+                if sub_boxes:
+                    candidate_boxes.extend(sub_boxes)
+                    continue
+        candidate_boxes.append((cx, cy, cw, ch))
+
+    union_mask = np.zeros((h, w), dtype=np.uint8)
+    max_dims = (0, 0)
+    max_box_area = 0
+    best_edge_density = 0.0
+    for cx, cy, cw, ch in candidate_boxes:
+        accepted, _, interior_edge_density = _evaluate_candidate(cx, cy, cw, ch)
+        if not accepted:
+            continue
+        box_area = cw * ch
         union_mask[cy : cy + ch, cx : cx + cw] = 1
         if box_area > max_box_area:
             max_box_area = box_area

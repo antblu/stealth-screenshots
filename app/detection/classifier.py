@@ -65,6 +65,40 @@ _UNNUMBERED_LABEL_RE = re.compile(
     r"^(?:question|problem|q)\s*[:.]\s*",
     re.IGNORECASE,
 )
+_PBQ_HEADING_RE = re.compile(
+    r"^(?:performance[\s-]+based[\s-]+(?:question|task)|pbq)\b"
+    r"(?:\s*#?\s*\d{1,4})?[\s.:)–—|-]*",
+    re.IGNORECASE,
+)
+_PBQ_ACTION_RE = re.compile(
+    r"^(?:(?:\d+[.)]|[•*-])\s*)?(?:(?:please|kindly|your task is to|you must|you need to)\s+)?"
+    r"(?:(?:using|in|on|from)\s+[^,]{1,80},\s*|use\s+[^.]{1,80}?\s+to\s+)?"
+    r"(?:partition|initialize|create|add|modify|extend|reduce|resize|grow|format|mount|unmount|"
+    r"configure|enable|disable|start|stop|restart|fix|repair|resolve|restore|set|change|apply|"
+    r"grant|remove|harden|allow|block|restrict|update|ensure|troubleshoot|complete)\s+\S",
+    re.IGNORECASE,
+)
+_PBQ_LINUX_TARGET_RE = re.compile(
+    r"\b(?:disks?|partitions?|physical volumes?|volume groups?|logical volumes?|lvm|"
+    r"file\s*systems?|ext[234]|xfs|mount points?|failed mount|fstab|"
+    r"systemd|systemctl|unit files?|[\w@.-]+\.service|port conflicts?|system services?|at boot|"
+    r"users?|user accounts?|groups?\s+(?:named|called)|file (?:permissions|ownership)|"
+    r"sudoers|suid|sgid|setuid|setgid|acls?|ssh|sshd(?:_config(?:\.d)?)?|"
+    r"firewalls?|ufw|firewalld|selinux|restorecon|semanage)\b|/(?:dev|etc|home|mnt|opt|srv|var|usr|tmp)/",
+    re.IGNORECASE,
+)
+_PBQ_VM_CONTEXT_RE = re.compile(
+    r"\b(?:the|this|provided|supplied|live|lab|linux)\s+(?:linux\s+)?"
+    r"(?:vm|virtual machine|terminal|shell)\b",
+    re.IGNORECASE,
+)
+_PBQ_REQUIRED_STATE_RE = re.compile(r"\b(?:must|should|needs?\s+to)\s+be\b", re.IGNORECASE)
+_SHELL_PROMPT_RE = re.compile(
+    r"^(?:\[[\w.-]+@[\w.-]+[^\]\n]*\]|[\w.-]+@[\w.-]+(?::[^\n]*?)?)\s*[$#](?:\s|$)",
+)
+_SEARCH_TABS_RE = re.compile(
+    r"\ball\s+images\s+(?:videos|shopping|news|maps)\b", re.IGNORECASE
+)
 _BLANK_RE = re.compile(
     r"(?:[A-Za-z0-9:)=\]]+\s+(?:_{2,}|_[-_]{2,})|(?:_{2,}|_[-_]{2,})\s+[A-Za-z0-9]+)"
 )
@@ -160,6 +194,9 @@ _REDACTED_OCR_TERMS_RE = re.compile(
     r"\b(?:learning\s+career\s+hub|linkedin|pearson|onvue|time\s+remaining|submit)\b",
     re.IGNORECASE,
 )
+_STANDALONE_OPTION_MARKER_RE = re.compile(r"[○◯◉●☐□☑☒■✓✔•·]+")
+_SINGLE_DIGIT_RE = re.compile(r"[0-9]")
+_NUMERIC_LINE_RE = re.compile(r"[+−-]?\d+(?:[.,]\d+)?(?:\s*%)?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,10 +207,25 @@ class QuestionClassification:
     number: str | None = None
     prompt: str = ""
     choice_count: int = 0
+    is_pbq: bool = False
+
+
+def strip_question_label(text: str) -> str:
+    """Strip leading question-number or unnumbered labels from each line of text."""
+    stripped_lines: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if label := _QUESTION_LABEL_RE.match(line):
+            line = line[label.end():].strip()
+        elif unnumbered := _UNNUMBERED_LABEL_RE.match(line):
+            line = line[unnumbered.end():].strip()
+        if line:
+            stripped_lines.append(line)
+    return "\n".join(stripped_lines)
 
 
 def sanitize_ocr_text_for_llm(text: str) -> str:
-    """Omit blocked platform/vendor words and phrases from OCR text."""
+    """Remove platform labels and stray option markers from OCR text."""
     cleaned_lines: list[str] = []
     for raw in text.splitlines():
         if _REDACTED_OCR_TERMS_RE.search(raw):
@@ -182,9 +234,24 @@ def sanitize_ocr_text_for_llm(text: str) -> str:
             line = re.sub(r"^(?:[:|•·\-–—]+\s*)+|(?:\s*[|•·\-–—]+)+$", "", line).strip()
         else:
             line = raw.strip()
-        if line:
+        if line and not _STANDALONE_OPTION_MARKER_RE.fullmatch(line):
             cleaned_lines.append(line)
-    return "\n".join(cleaned_lines)
+
+    content: list[str] = []
+    for index, line in enumerate(cleaned_lines):
+        if _SINGLE_DIGIT_RE.fullmatch(line):
+            previous = cleaned_lines[index - 1] if index else ""
+            following = cleaned_lines[index + 1] if index + 1 < len(cleaned_lines) else ""
+            # Numeric choices often form a group. A trailing digit can complete a value prompt.
+            in_numeric_group = any(
+                neighbor != line and _NUMERIC_LINE_RE.fullmatch(neighbor)
+                for neighbor in (previous, following)
+            )
+            completes_value = not following and previous.endswith((":", "="))
+            if not (in_numeric_group or completes_value):
+                continue
+        content.append(line)
+    return "\n".join(content)
 
 
 def content_lines(text: str) -> list[str]:
@@ -195,6 +262,27 @@ def content_lines(text: str) -> list[str]:
         if line and not _UI_LINE_RE.fullmatch(line) and not _UI_BANNER_RE.search(line):
             lines.append(line)
     return lines
+
+
+def shell_prompt_command(line: str) -> str | None:
+    """Return the text after a recognized shell prompt, including an empty prompt."""
+    match = _SHELL_PROMPT_RE.match(line)
+    return line[match.end():].strip(" \t_|▌█") if match else None
+
+
+def hands_on_instruction_lines(text: str) -> list[str]:
+    """Find stable instruction lines independently of the visible terminal output."""
+    return [
+        line for line in content_lines(text)
+        if _PBQ_ACTION_RE.match(line) and _PBQ_LINUX_TARGET_RE.search(line)
+    ]
+
+
+def _is_non_question_screen(lines: list[str]) -> bool:
+    text = "\n".join(lines).casefold()
+    if re.search(r"\bkeep (?:these |display )?changes\b", text) and re.search(r"\brevert\b", text):
+        return True
+    return bool(_SEARCH_TABS_RE.search(text) and re.search(r"\b(?:google|search tools)\b", text))
 
 
 def _scope_prior_feedback(lines: list[str]) -> tuple[list[str], bool]:
@@ -254,6 +342,33 @@ def _scope_prior_feedback(lines: list[str]) -> tuple[list[str], bool]:
     return suffix, False
 
 
+def _find_pbq_prompt(lines: list[str]) -> str:
+    """Find a hands-on task even when OCR misses the terminal pane."""
+    body = strip_question_label("\n".join(lines)).splitlines()
+    has_heading = any(_PBQ_HEADING_RE.match(line) for line in body)
+    task_lines = [_PBQ_HEADING_RE.sub("", line) for line in body if not _SHELL_PROMPT_RE.match(line)]
+    task_lines = [line for line in task_lines if line]
+    task_text = "\n".join(task_lines)
+    if not has_heading and "?" in task_text and len(_MCQ_OPTION_RE.findall(task_text)) >= 2:
+        return ""
+
+    has_vm_context = bool(_PBQ_VM_CONTEXT_RE.search(task_text)) or any(
+        _SHELL_PROMPT_RE.match(line) for line in body
+    )
+    for index, line in enumerate(task_lines):
+        window = " ".join(task_lines[index:index + 2])
+        if _PBQ_ACTION_RE.match(window) and (
+            has_heading or has_vm_context or _PBQ_LINUX_TARGET_RE.search(window)
+        ):
+            return line if _PBQ_ACTION_RE.match(line) else window
+        if has_heading and _PROMPT_RE.match(window):
+            return line if _PROMPT_RE.match(line) else window
+        if (has_heading or has_vm_context) and _PBQ_REQUIRED_STATE_RE.search(line):
+            if _PBQ_LINUX_TARGET_RE.search(window):
+                return line
+    return ""
+
+
 def classify_question(
     text: str,
     *,
@@ -284,8 +399,14 @@ def classify_question(
                 is_question=False, confidence=0.0, reasons=["text_too_short"]
             )
 
-    score = 0.0
+    if _is_non_question_screen(lines):
+        return QuestionClassification(is_question=False, confidence=0.0, reasons=["non_question_screen"])
+
+    pbq_prompt = _find_pbq_prompt(lines)
+    score = 0.60 if pbq_prompt else 0.0
     reasons: list[str] = []
+    if pbq_prompt:
+        reasons.append("performance_based_task")
 
     number = None
     body: list[str] = []
@@ -310,7 +431,7 @@ def classify_question(
 
     has_tf_pair = "true" in tf_tokens and "false" in tf_tokens
 
-    prompt = ""
+    prompt = pbq_prompt
     directive = ""
     weak_directive = ""
     context = False
@@ -428,7 +549,7 @@ def classify_question(
         reasons.append("visual_figure")
 
     confidence = min(1.0, round(score, 3))
-    is_question = bool(stem) and confidence >= min_confidence
+    is_question = bool(stem or pbq_prompt) and confidence >= min_confidence
     if has_menu_header and not is_question:
         reasons.append("ui_menu")
     return QuestionClassification(
@@ -438,6 +559,7 @@ def classify_question(
         number=number,
         prompt=prompt or weak_directive or next((line for line in body if len(line) >= min_length), ""),
         choice_count=choice_count,
+        is_pbq=bool(pbq_prompt),
     )
 
 
@@ -484,12 +606,15 @@ def evaluate_text_only_safety(
     figure_detail: str = "",
 ) -> tuple[bool, str | None]:
     """Return ``(is_safe, vision_reason)`` for text-only vs vision routing."""
+    lines = content_lines(text)
+    if _find_pbq_prompt(lines):
+        return False, "performance_based_task"
     if has_visual_figure:
         detail = f"({figure_detail})" if figure_detail else ""
         return False, f"has_figure{detail}"
     if ocr_score < min_ocr_score:
         return False, f"ocr_score({ocr_score:.2f}<{min_ocr_score:.2f})"
-    cleaned = "\n".join(content_lines(text)).strip()
+    cleaned = "\n".join(lines)
     if len(cleaned) < 8:
         return False, "text_too_short"
     if visual_match := _find_visual_cue(cleaned):

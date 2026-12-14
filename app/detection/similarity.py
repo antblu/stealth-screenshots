@@ -10,6 +10,7 @@ from itertools import chain
 
 from rapidfuzz import fuzz
 
+from app.detection.classifier import strip_question_label
 from app.detection.visual import hamming_distance
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -69,6 +70,7 @@ class DuplicateDetector:
         window_size: int = 50,
         similarity_threshold: float = 85.0,
         phash_threshold: int = 6,
+        near_identical_phash_threshold: int = 4,
         visual_change_phash_threshold: int | None = 10,
     ) -> None:
         self._entries: deque[DedupEntry] = deque(maxlen=window_size)
@@ -76,6 +78,7 @@ class DuplicateDetector:
         self._seq: int = 0
         self._similarity_threshold = similarity_threshold
         self._phash_threshold = phash_threshold
+        self._near_identical_phash_threshold = near_identical_phash_threshold
         self._visual_change_phash_threshold = visual_change_phash_threshold
 
     def is_pair_duplicate(
@@ -135,6 +138,17 @@ class DuplicateDetector:
                     >= threshold
                 ):
                     return True
+                if (
+                    phash is not None
+                    and prev_phash is not None
+                    and hamming_distance(phash, prev_phash) <= self._near_identical_phash_threshold
+                    and (significant == prev_significant or sorted(significant) == sorted(prev_significant))
+                    and (
+                        fuzz.token_set_ratio(normalized_text, prev_text) >= 82.0
+                        or fuzz.partial_ratio(normalized_text, prev_text) >= 85.0
+                    )
+                ):
+                    return True
             return False
         if phash is not None and prev_phash is not None:
             return hamming_distance(phash, prev_phash) <= self._phash_threshold
@@ -160,8 +174,11 @@ class DuplicateDetector:
         best_similarity: float | None = None
         min_phash_distance: int | None = None
 
-        entries = chain(reversed(self._entries), reversed(list(self._pending.values())))
-        for entry in entries:
+        tagged_entries = chain(
+            ((True, e) for e in reversed(list(self._pending.values()))),
+            ((False, e) for e in reversed(self._entries)),
+        )
+        for is_pending, entry in tagged_entries:
             p_dist = (
                 hamming_distance(phash, entry.phash)
                 if phash is not None and entry.phash is not None
@@ -170,12 +187,25 @@ class DuplicateDetector:
             if p_dist is not None and (min_phash_distance is None or p_dist < min_phash_distance):
                 min_phash_distance = p_dist
 
-            if (
+            is_near_identical = (
+                p_dist is not None and p_dist <= self._near_identical_phash_threshold
+            )
+            number_mismatch = (
                 question_number is not None
                 and entry.question_number is not None
                 and question_number != entry.question_number
-            ):
-                continue
+            )
+            if number_mismatch:
+                if not is_near_identical:
+                    continue
+                is_sequential_step = (
+                    question_number.isdigit()
+                    and entry.question_number.isdigit()
+                    and len(question_number) == len(entry.question_number)
+                    and abs(int(question_number) - int(entry.question_number)) == 1
+                )
+                if is_sequential_step and not is_pending:
+                    continue
 
             if (
                 allow_visual_override
@@ -188,8 +218,12 @@ class DuplicateDetector:
 
             text_sim: float | None = None
             full_sim: float = 0.0
+            tok_set_sim: float = 0.0
+            part_sim: float = 0.0
             if normalized_text and entry.normalized_text:
                 full_sim = float(fuzz.token_sort_ratio(normalized_text, entry.normalized_text))
+                tok_set_sim = float(fuzz.token_set_ratio(normalized_text, entry.normalized_text))
+                part_sim = float(fuzz.partial_ratio(normalized_text, entry.normalized_text))
                 text_sim = max(
                     float(fuzz.ratio(normalized_text, entry.normalized_text)),
                     full_sim,
@@ -197,55 +231,138 @@ class DuplicateDetector:
             elif prompt_text and entry.prompt_text:
                 text_sim = float(fuzz.ratio(prompt_text, entry.prompt_text))
 
-            if text_sim is not None and (best_similarity is None or text_sim > best_similarity):
+            if not number_mismatch and text_sim is not None and (best_similarity is None or text_sim > best_similarity):
                 best_similarity = text_sim
 
             pair_v_thresh = self._visual_change_phash_threshold if allow_visual_override else 64
-            matched = self.is_pair_duplicate(
-                normalized_text,
-                entry.normalized_text,
-                phash=phash,
-                prev_phash=entry.phash,
-                similarity_threshold=threshold,
-                visual_change_phash_threshold=pair_v_thresh,
-            )
-            allow_prompt_fallback = True
-            if normalized_text and entry.normalized_text and question_number is None:
-                allow_prompt_fallback = (
-                    len(normalized_text) <= len(entry.normalized_text) * 1.30
-                    and full_sim >= 70.0
-                )
-            if (
-                not matched
-                and allow_prompt_fallback
-                and prompt_text
-                and entry.prompt_text
-                and (
-                    (question_number is not None and question_number == entry.question_number)
-                    or prompt_is_interrogative
-                )
-            ):
+            matched = False
+            if not number_mismatch:
                 matched = self.is_pair_duplicate(
-                    prompt_text,
-                    entry.prompt_text,
+                    normalized_text,
+                    entry.normalized_text,
                     phash=phash,
                     prev_phash=entry.phash,
                     similarity_threshold=threshold,
-                    visual_change_phash_threshold=self._visual_change_phash_threshold,
+                    visual_change_phash_threshold=pair_v_thresh,
                 )
-                if matched:
-                    prompt_sim = float(fuzz.ratio(prompt_text, entry.prompt_text))
-                    if best_similarity is None or prompt_sim > best_similarity:
-                        best_similarity = prompt_sim
+                allow_prompt_fallback = True
+                if normalized_text and entry.normalized_text and question_number is None and not is_near_identical:
+                    allow_prompt_fallback = (
+                        len(normalized_text) <= len(entry.normalized_text) * 1.30
+                        and full_sim >= 70.0
+                    )
+                if (
+                    not matched
+                    and allow_prompt_fallback
+                    and prompt_text
+                    and entry.prompt_text
+                    and (
+                        (question_number is not None and question_number == entry.question_number)
+                        or prompt_is_interrogative
+                    )
+                ):
+                    matched = self.is_pair_duplicate(
+                        prompt_text,
+                        entry.prompt_text,
+                        phash=phash,
+                        prev_phash=entry.phash,
+                        similarity_threshold=threshold,
+                        visual_change_phash_threshold=self._visual_change_phash_threshold,
+                    )
+                    if matched:
+                        prompt_sim = float(fuzz.ratio(prompt_text, entry.prompt_text))
+                        if best_similarity is None or prompt_sim > best_similarity:
+                            best_similarity = prompt_sim
 
+                if (
+                    not matched
+                    and threshold < 100
+                    and question_number is not None
+                    and entry.question_number is not None
+                    and question_number == entry.question_number
+                    and p_dist is not None
+                    and p_dist <= self._phash_threshold
+                ):
+                    matched = True
+
+            # Body-verified fallback on near-identical frames (p_dist <= near_identical_phash_threshold)
+            # when question_number jittered (e.g. '14' vs '4', or '4' vs None).
             if (
                 not matched
                 and threshold < 100
-                and question_number is not None
-                and entry.question_number is not None
-                and question_number == entry.question_number
-                and p_dist is not None
-                and p_dist <= self._phash_threshold
+                and is_near_identical
+                and (number_mismatch or (question_number is None) != (entry.question_number is None))
+            ):
+                body_a = normalize_text(strip_question_label(normalized_text))
+                body_b = normalize_text(strip_question_label(entry.normalized_text))
+                if body_a and body_b:
+                    body_sig_a = _SIGNIFICANT_RE.findall(body_a)
+                    body_sig_b = _SIGNIFICANT_RE.findall(body_b)
+                    if (
+                        body_sig_a == body_sig_b
+                        and self.is_pair_duplicate(
+                            body_a,
+                            body_b,
+                            phash=phash,
+                            prev_phash=entry.phash,
+                            similarity_threshold=threshold,
+                            visual_change_phash_threshold=pair_v_thresh,
+                        )
+                    ):
+                        matched = True
+                        body_sim = float(fuzz.ratio(body_a, body_b))
+                        if best_similarity is None or body_sim > best_similarity:
+                            best_similarity = body_sim
+
+            # Handle near-identical in-flight frames (p_dist <= near_identical_phash_threshold)
+            # when OCR jitter mutates question_number or tokens outside the prompt stem.
+            if (
+                not matched
+                and is_pending
+                and threshold < 100
+                and is_near_identical
+                and prompt_text
+                and entry.prompt_text
+                and _SIGNIFICANT_RE.findall(prompt_text) == _SIGNIFICANT_RE.findall(entry.prompt_text)
+                and (
+                    fuzz.token_set_ratio(prompt_text, entry.prompt_text) >= 82.0
+                    or fuzz.partial_ratio(prompt_text, entry.prompt_text) >= 85.0
+                )
+                and (tok_set_sim >= 82.0 or part_sim >= 85.0 or not normalized_text or not entry.normalized_text)
+            ):
+                matched = True
+                if text_sim is not None and (best_similarity is None or text_sim > best_similarity):
+                    best_similarity = text_sim
+
+            # Protect active in-flight pending submissions from self-superseding on same prompt.
+            if (
+                not matched
+                and is_pending
+                and threshold < 100
+                and not number_mismatch
+                and prompt_text
+                and entry.prompt_text
+                and _SIGNIFICANT_RE.findall(prompt_text) == _SIGNIFICANT_RE.findall(entry.prompt_text)
+                and fuzz.ratio(prompt_text, entry.prompt_text) >= 90.0
+                and (
+                    p_dist is None
+                    or p_dist <= (
+                        self._visual_change_phash_threshold
+                        if self._visual_change_phash_threshold is not None
+                        else 10
+                    )
+                )
+                and (
+                    is_near_identical
+                    or (
+                        not allow_visual_override
+                        and (
+                            not normalized_text
+                            or not entry.normalized_text
+                            or len(normalized_text) <= len(entry.normalized_text) * 1.30
+                        )
+                    )
+                )
             ):
                 matched = True
 

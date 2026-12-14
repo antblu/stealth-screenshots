@@ -3,20 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import os
+import re
+import socket
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
 
-from app.detection.classifier import sanitize_ocr_text_for_llm
-from app.detection.state import DetectionResult, QuestionDetector
-from app.llm.client import ChatView, LLMClientError, LLMRequestSuperseded, MultimodalLLMClient
+from app.detection.classifier import classify_question, sanitize_ocr_text_for_llm
+from app.detection.state import QuestionDetector
+from app.llm.client import (
+    MAX_PRIOR_VIEWS,
+    ChatView,
+    LLMClientError,
+    LLMRequestSuperseded,
+    MultimodalLLMClient,
+)
 from app.metrics import MetricsRegistry
 from app.source.buffer import BoundedFrameBuffer
 from app.storage.repository import InMemoryQuestionRepository, QuestionRecord
 
 logger = logging.getLogger(__name__)
+_NO_COMMANDS = "[NO_COMMANDS]"
+_COMMAND_LIST_PREFIX_RE = re.compile(r"^[ \t]*\d+[.)][ \t]+", re.MULTILINE)
+
+
+def _build_version() -> str:
+    digest = hashlib.sha256()
+    package = Path(__file__).resolve().parents[1]
+    for source in sorted(package.rglob("*.py")):
+        digest.update(source.relative_to(package).as_posix().encode())
+        digest.update(source.read_bytes())
+    return digest.hexdigest()[:12]
 
 
 class NoCapturedFrameError(RuntimeError):
@@ -55,10 +78,11 @@ def _format_decision_log(
         if upload_width is not None and upload_height is not None
         else "na"
     )
-    nbytes = str(payload_size_bytes) if payload_size_bytes is not None else "0"
+    nbytes = "0" if (decision == "cached_replay" or payload_size_bytes is None) else str(payload_size_bytes)
+    effective_mode = "cached" if decision == "cached_replay" else mode
     vreason = vision_reason or "none"
     return (
-        f"frame={frame_id} decision={decision} mode={mode} settle_ms={settle} settle_mode={smode} "
+        f"frame={frame_id} decision={decision} mode={effective_mode} settle_ms={settle} settle_mode={smode} "
         f"ocr={ocr} conf={confidence:.2f} signals={signals} dedup_sim={sim} "
         f"phash_dist={pdist} size={dims} bytes={nbytes} vision_reason={vreason}"
     )
@@ -90,7 +114,7 @@ class SubmissionItem:
     image_detail: str | None = None
     model_override: str | None = None
     prior_views: tuple[ChatView, ...] = ()
-    is_continuation: bool = False
+    is_pbq: bool = False
     mode: str = "vision"
     text_only_content: str | None = None
     vision_reason: str | None = None
@@ -111,6 +135,8 @@ class ProcessingWorker:
         max_concurrent_requests: int = 1,
     ) -> None:
         self._buffer = buffer
+        self._instance_id = uuid4().hex
+        self._build_version = _build_version()
         self._detector = detector
         self._llm_client = llm_client
         self._repository = repository
@@ -124,8 +150,7 @@ class ProcessingWorker:
         self.processing_active: bool = False
         self._latest_frame: tuple[int, bytes, float] | None = None
         self._active_conversation_id: str | None = None
-        self._views_by_conversation: OrderedDict[str, list[ChatView]] = OrderedDict()
-        self._pending_view_indices: dict[str, tuple[str, int]] = {}
+        self._views_by_conversation: OrderedDict[str, OrderedDict[str, ChatView]] = OrderedDict()
 
         self._metrics.set_value(
             "submission_queue_capacity", self._submission_queue.maxsize
@@ -145,6 +170,11 @@ class ProcessingWorker:
 
     async def run(self) -> None:
         """Process buffered frames and dispatch the newest pending view."""
+        logger.info(
+            "Capture worker started instance=%s host=%s pid=%d build=%s prompt=%s",
+            self._instance_id, socket.gethostname(), os.getpid(), self._build_version,
+            self._llm_client.prompt_version,
+        )
         self.processing_active = True
         senders = [
             asyncio.create_task(self._sender_loop(), name=f"llm-sender-{index}")
@@ -188,6 +218,7 @@ class ProcessingWorker:
             else len(item.payload_bytes)
         )
         logger.info(
+            "%s request_id=%s-%s instance=%s build=%s prompt=%s trigger=%s",
             _format_decision_log(
                 frame_id=item.frame_id,
                 decision=decision,
@@ -203,7 +234,13 @@ class ProcessingWorker:
                 upload_height=None if item.mode == "text_only" else item.upload_height,
                 payload_size_bytes=nbytes,
                 vision_reason=item.vision_reason,
-            )
+            ),
+            self._instance_id,
+            item.record_id,
+            self._instance_id,
+            self._build_version,
+            self._llm_client.prompt_version,
+            item.classifier_reasons[0] if item.vision_reason == "manual_override" else "automatic",
         )
 
     def _mark_superseded(self, item: SubmissionItem, *, attempted: bool) -> None:
@@ -220,22 +257,13 @@ class ProcessingWorker:
             if item.superseded.is_set():
                 self._mark_superseded(item, attempted=False)
                 return
+            self._log_item_decision(item, "sending")
             self._metrics.record_latency(
                 "queue_wait_ms", (time.perf_counter() - item.enqueued_mono) * 1000.0
             )
             started = True
             self._active_submissions += 1
             self._metrics.set_value("in_flight_llm_requests", self._active_submissions)
-            stream_chunks: list[str] = []
-
-            def _on_delta(delta: str) -> None:
-                stream_chunks.append(delta)
-                self._repository.update_partial_answer(
-                    item.record_id,
-                    answer_text="".join(stream_chunks),
-                    delta=delta,
-                )
-
             llm_response = await self._llm_client.answer_question(
                 item.payload_bytes,
                 image_media_type=item.media_type,
@@ -244,8 +272,12 @@ class ProcessingWorker:
                 prior_views=item.prior_views,
                 text_only_content=item.text_only_content,
                 superseded=item.superseded,
-                on_delta=_on_delta,
+                request_id=f"{self._instance_id}-{item.record_id}",
             )
+            text = llm_response.text
+            if item.is_pbq:
+                text = _COMMAND_LIST_PREFIX_RE.sub("", text).strip()
+            answer_text = None if text == _NO_COMMANDS else text
             if llm_response.first_upload_completed_mono is not None:
                 d2s_ms = (
                     llm_response.first_upload_completed_mono - item.accepted_mono
@@ -260,16 +292,9 @@ class ProcessingWorker:
                 answer_id=item.record_id,
                 conversation_id=item.conversation_id,
             )
-            view_ref = self._pending_view_indices.pop(item.record_id, None)
-            if view_ref is not None:
-                conv_id, view_idx = view_ref
-                views = self._views_by_conversation.get(conv_id)
-                if views is not None and 0 <= view_idx < len(views):
-                    views[view_idx] = ChatView(
-                        image_bytes=item.payload_bytes,
-                        media_type=item.media_type,
-                        answer_text=llm_response.text,
-                    )
+            views = self._views_by_conversation.get(item.conversation_id)
+            if views is not None and item.record_id in views:
+                views[item.record_id] = replace(views[item.record_id], answer_text=answer_text)
             self._repository.set_usage(
                 item.record_id,
                 prompt_tokens=llm_response.prompt_tokens,
@@ -278,7 +303,7 @@ class ProcessingWorker:
             )
             self._repository.mark_completed(
                 item.record_id,
-                answer_text=llm_response.text,
+                answer_text=answer_text,
                 latency_ms=llm_response.latency_ms,
                 model=llm_response.model,
             )
@@ -289,23 +314,19 @@ class ProcessingWorker:
                 int(llm_response.latency_ms),
             )
         except LLMRequestSuperseded as exc:
-            self._pending_view_indices.pop(item.record_id, None)
             self._mark_superseded(item, attempted=exc.attempted)
         except asyncio.CancelledError:
-            self._pending_view_indices.pop(item.record_id, None)
             self._detector.release_pending(item.dedup_token)
             self._repository.mark_failed(item.record_id, error="worker_shutdown")
             if not started:
                 self._metrics.inc("questions_never_reached_endpoint")
             raise
         except LLMClientError as exc:
-            self._pending_view_indices.pop(item.record_id, None)
             self._detector.release_pending(item.dedup_token)
             self._repository.mark_failed(item.record_id, error=str(exc))
             self._log_item_decision(item, "failed")
             logger.warning("Question %s LLM processing failed: %s", item.record_id, exc)
         except Exception as exc:
-            self._pending_view_indices.pop(item.record_id, None)
             self._detector.release_pending(item.dedup_token)
             self._repository.mark_failed(item.record_id, error=type(exc).__name__)
             self._log_item_decision(item, "failed")
@@ -330,31 +351,20 @@ class ProcessingWorker:
         *,
         record_id: str,
         conversation_id: str,
-        payload_bytes: bytes,
-        media_type: str,
+        view: ChatView,
         append: bool,
     ) -> tuple[ChatView, ...]:
-        prior_views: tuple[ChatView, ...] = ()
-        if append:
-            existing = self._views_by_conversation.get(conversation_id)
-            if existing is None:
-                existing = []
-                self._views_by_conversation[conversation_id] = existing
-            else:
-                prior_views = tuple(existing)
-                self._views_by_conversation.move_to_end(conversation_id)
-            view_idx = len(existing)
-            existing.append(ChatView(payload_bytes, media_type, None))
-        else:
-            self._views_by_conversation[conversation_id] = [
-                ChatView(payload_bytes, media_type, None)
-            ]
-            self._views_by_conversation.move_to_end(conversation_id)
-            while len(self._views_by_conversation) > 20:
-                self._views_by_conversation.popitem(last=False)
-            view_idx = 0
+        if not append or conversation_id not in self._views_by_conversation:
+            self._views_by_conversation[conversation_id] = OrderedDict()
+        views = self._views_by_conversation[conversation_id]
+        prior_views = tuple(views.values())[-MAX_PRIOR_VIEWS:]
+        views[record_id] = view
+        if len(views) > MAX_PRIOR_VIEWS + 1:
+            views.popitem(last=False)
+        self._views_by_conversation.move_to_end(conversation_id)
+        if len(self._views_by_conversation) > 20:
+            self._views_by_conversation.popitem(last=False)
         self._active_conversation_id = conversation_id
-        self._pending_view_indices[record_id] = (conversation_id, view_idx)
         return prior_views
 
     async def _dispatch_item(self, item: SubmissionItem) -> None:
@@ -398,8 +408,7 @@ class ProcessingWorker:
         self._register_view(
             record_id=record.id,
             conversation_id=record.conversation_id,
-            payload_bytes=upload_bytes,
-            media_type=media_type,
+            view=ChatView(upload_bytes, media_type, None),
             append=False,
         )
         item = SubmissionItem(
@@ -416,6 +425,7 @@ class ProcessingWorker:
             classifier_reasons=("manual_force",),
             upload_width=upload_w,
             upload_height=upload_h,
+            is_pbq=classify_question(ocr_text).is_pbq,
             vision_reason="manual_override",
         )
         await self._dispatch_item(item)
@@ -454,6 +464,7 @@ class ProcessingWorker:
             upload_height=upload_h,
             image_detail="high",
             model_override=resolved_model if model else None,
+            is_pbq=classify_question(ocr_text).is_pbq,
             vision_reason="manual_override",
         )
         await self._dispatch_item(item)
@@ -481,8 +492,7 @@ class ProcessingWorker:
         prior_views = self._register_view(
             record_id=record.id,
             conversation_id=conv_id,
-            payload_bytes=upload_bytes,
-            media_type=media_type,
+            view=ChatView(upload_bytes, media_type, None),
             append=True,
         )
         item = SubmissionItem(
@@ -500,7 +510,7 @@ class ProcessingWorker:
             upload_width=upload_w,
             upload_height=upload_h,
             prior_views=prior_views,
-            is_continuation=True,
+            is_pbq=classify_question(ocr_text).is_pbq,
             vision_reason="manual_override",
         )
         await self._dispatch_item(item)
@@ -536,6 +546,7 @@ class ProcessingWorker:
                     _format_decision_log(
                         frame_id=frame_id,
                         decision="cached_replay",
+                        mode="cached",
                         settle_elapsed_ms=result.settle_elapsed_ms,
                         settle_mode=result.settle_mode,
                         ocr_engine=result.ocr_engine,
@@ -545,7 +556,7 @@ class ProcessingWorker:
                         dedup_phash_distance=result.dedup_phash_distance,
                         upload_width=None,
                         upload_height=None,
-                        payload_size_bytes=len(jpeg_bytes),
+                        payload_size_bytes=0,
                     )
                 )
         elif result.reason in ("not_a_question", "duplicate_question"):
@@ -588,22 +599,13 @@ class ProcessingWorker:
         self._metrics.inc("questions_detected")
         self._metrics.set_value("last_question_at", datetime.now(timezone.utc))
 
-        target_conv_id = (
-            (result.continuation_conversation_id or self._active_conversation_id)
-            if result.is_continuation
-            else None
-        )
-        existing_views = (
-            self._views_by_conversation.get(target_conv_id, ())
-            if (result.is_continuation and target_conv_id)
-            else ()
-        )
-        if result.is_continuation:
+        target_conv_id = result.continuation_conversation_id
+        if result.is_pbq:
             use_text_only = False
-            vision_reason: str | None = "scroll_continuation"
-        elif existing_views:
+            vision_reason: str | None = "performance_based_task"
+        elif target_conv_id is not None:
             use_text_only = False
-            vision_reason = "multi_view_conversation"
+            vision_reason = "scroll_continuation"
         else:
             ocr_score = result.ocr_weighted_score or result.ocr_mean_score
             use_text_only, vision_reason = self._llm_client.evaluate_text_only_route(
@@ -614,7 +616,11 @@ class ProcessingWorker:
             )
         mode = "text_only" if use_text_only else "vision"
         selected_model = self._llm_client.select_model(mode=mode)
-        clean_text = sanitize_ocr_text_for_llm(result.clean_text or result.raw_text)
+        clean_text = (
+            sanitize_ocr_text_for_llm(result.clean_text or result.raw_text)
+            if use_text_only
+            else None
+        )
 
         record = self._repository.create_pending(
             frame_id=frame_id,
@@ -623,8 +629,7 @@ class ProcessingWorker:
             model=selected_model,
             conversation_id=target_conv_id,
         )
-        if not result.is_continuation:
-            self._detector.set_active_conversation(result.dedup_token, record.conversation_id)
+        self._detector.set_active_conversation(result.dedup_token, record.conversation_id)
 
         payload_bytes = (
             result.cropped_jpeg_bytes
@@ -634,9 +639,8 @@ class ProcessingWorker:
         prior_views = self._register_view(
             record_id=record.id,
             conversation_id=record.conversation_id,
-            payload_bytes=payload_bytes,
-            media_type=result.upload_media_type,
-            append=result.is_continuation,
+            view=ChatView(payload_bytes, result.upload_media_type, None, text_content=clean_text),
+            append=target_conv_id is not None and not result.is_pbq,
         )
         enqueued_mono = time.perf_counter()
         item = SubmissionItem(
@@ -660,9 +664,9 @@ class ProcessingWorker:
             upload_width=result.upload_width,
             upload_height=result.upload_height,
             prior_views=prior_views,
-            is_continuation=result.is_continuation,
+            is_pbq=result.is_pbq,
             mode=mode,
-            text_only_content=clean_text if mode == "text_only" else None,
+            text_only_content=clean_text,
             vision_reason=None if mode == "text_only" else vision_reason,
         )
         await self._dispatch_item(item)

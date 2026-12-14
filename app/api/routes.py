@@ -82,7 +82,7 @@ async def get_status(request: Request) -> StatusResponse:
     tags=["questions"],
 )
 async def get_latest(request: Request, response: Response) -> QuestionResponse:
-    """Return the most recent non-empty completed question, or latest pending/failed status."""
+    """Return the latest completed result, or the current status before completion."""
     repo = request.app.state.container.repository
     record = repo.get_latest_completed()
     if record is None:
@@ -96,7 +96,10 @@ async def get_latest(request: Request, response: Response) -> QuestionResponse:
     response.headers.update(_LIVE_HEADERS)
     if record.status == "pending":
         response.status_code = status.HTTP_202_ACCEPTED
-    return _to_schema(record)
+    result = _to_schema(record)
+    if record.status != "completed":
+        result.answer_text = None
+    return result
 
 
 @router.get(
@@ -168,7 +171,7 @@ async def get_question(question_id: str, request: Request) -> QuestionResponse:
     tags=["questions"],
 )
 async def stream_events(request: Request) -> StreamingResponse:
-    """Stream live question detection, token delta, completion, and replay events over SSE."""
+    """Stream live question detection, completion, failure, and replay events over SSE."""
     repo = request.app.state.container.repository
     queue = repo.subscribe()
 
@@ -558,7 +561,7 @@ _TEMP_UI_HTML = """<!DOCTYPE html>
           `Model: ${data.model} · Image sent: ${imgSentLabel} · Tokens sent: ${tokensSent}${totalTok} · Latency: ${latency} · Completed: ${ts}`;
 
         answerIdEl.textContent = data.id;
-        answerTextEl.textContent = data.answer_text || "(empty)";
+        answerTextEl.textContent = data.answer_text;
         answerTextEl.classList.remove("empty");
 
         const imageSent = Boolean(data.image_sent);

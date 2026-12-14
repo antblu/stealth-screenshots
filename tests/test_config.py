@@ -43,6 +43,8 @@ def test_load_project_configuration_yaml(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cfg.detection.scroll_motion_frames == 3
     assert cfg.detection.retrigger_cooldown_seconds == 1.0
     assert cfg.detection.text_detail_min_tiles == 3
+    assert cfg.detection.phash_threshold == 4
+    assert cfg.detection.near_identical_phash_threshold == 4
     assert cfg.detection.visual_change_phash_threshold == 10
     assert cfg.detection.skip_feedback_screens is True
     assert cfg.detection.hot_tile_masking is True
@@ -65,7 +67,7 @@ def test_load_project_configuration_yaml(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cfg.llm.stream is True
     assert cfg.server.port == 8000
     prompt = cfg.llm.resolve_system_prompt()
-    assert "UNKNOWN" in prompt
+    assert "Output only the exact commands to type" in prompt
 
 
 def test_reject_reused_llm_and_server_token() -> None:
@@ -118,8 +120,7 @@ def test_system_prompt_append_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
 
     cfg = load_config(Path("configuration.yaml"), load_dotenv=False)
     prompt = cfg.llm.resolve_system_prompt()
-    assert prompt.startswith("Answer all identifiable exam questions")
-    assert prompt.endswith("\n\nExtra instruction at the end.")
+    assert prompt == Path("system_prompt.txt").read_text().strip() + "\n\nExtra instruction at the end."
 
 
 def test_nanokvm_uses_system_prompt_txt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -131,7 +132,7 @@ def test_nanokvm_uses_system_prompt_txt(monkeypatch: pytest.MonkeyPatch) -> None
 
     cfg = load_config(Path("configuration.yaml"), load_dotenv=False)
     assert cfg.llm.system_prompt_file == "./system_prompt.txt"
-    assert cfg.llm.resolve_system_prompt().startswith("Answer all identifiable exam questions")
+    assert cfg.llm.resolve_system_prompt() == Path("system_prompt.txt").read_text().strip()
 
 
 def test_reject_invalid_ignore_regions() -> None:

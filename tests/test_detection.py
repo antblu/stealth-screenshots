@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.config import DetectionConfig
-from app.detection.classifier import classify_question
+from app.detection.classifier import classify_question, evaluate_text_only_safety
 from app.detection.similarity import DuplicateDetector, normalize_text, text_similarity
 from app.detection.state import QuestionDetector
 from app.detection.visual import compute_phash, compute_ssim, decode_jpeg, hamming_distance, to_normalized_gray
@@ -52,6 +52,34 @@ def test_question_classifier() -> None:
     statement = classify_question("Q07/20\nWater boils at a lower temperature at high altitude.")
     assert statement.is_question and statement.number == "7"
     assert not classify_question("Question 7\nNext\nTime remaining: 05:42").is_question
+
+
+@pytest.mark.parametrize("text", [
+    "1) Partition the new disk.\n2) Extend the logical volume and grow the ext4 filesystem.",
+    "Fix the broken unit file and enable the service at boot.",
+    "Create the user buildbot and configure the sudoers drop-in.",
+    "Harden /etc/ssh/sshd_config and configure firewalld rules.",
+    "PBQ 4\nUsing the provided VM, complete the tasks in the instructions.",
+    "Make the required changes.\nFix the issue.\n[student@vm ~]$",
+    "In the provided VM, /srv/archive must be mounted at boot.",
+])
+def test_pbq_instructions_are_detected_and_require_a_screenshot(text: str) -> None:
+    result = classify_question(text)
+    assert result.is_question and result.is_pbq
+    assert evaluate_text_only_safety(text, has_visual_figure=False, ocr_score=0.99) == (
+        False, "performance_based_task"
+    )
+
+
+def test_linux_terminal_without_a_task_is_ignored_and_linux_mcq_can_use_text() -> None:
+    terminal = "Ubuntu 24.04 LTS\nstudent@vm:~$ lsblk\nNAME MAJ:MIN RM SIZE RO TYPE\nstudent@vm:~$"
+    assert not classify_question(terminal).is_question
+    assert not classify_question("Performance-based question\nLinux terminal\nNext").is_question
+
+    mcq = "Create a user with no login shell. Which command does this?\nA. useradd\nB. usermod"
+    result = classify_question(mcq)
+    assert result.is_question and not result.is_pbq
+    assert evaluate_text_only_safety(mcq, has_visual_figure=False, ocr_score=0.99) == (True, None)
 
 
 def test_text_normalization_and_similarity() -> None:
@@ -1325,8 +1353,12 @@ async def test_blocked_ocr_terms_omitted_from_llm_payload() -> None:
         "LinkedIn | Learning Career Hub\n"
         "Pearson OnVUE\n"
         "Time Remaining: 12:34\n"
+        "4\n"
         "Question 1: On LinkedIn Learning Career Hub, which Pearson OnVue rule applies?\n"
+        "○\n"
         "A. TCP/IP\n"
+        "4\n"
+        "□\n"
         "B. None of the above\n"
         "Submit"
     )
@@ -1335,6 +1367,10 @@ async def test_blocked_ocr_terms_omitted_from_llm_payload() -> None:
         assert term not in sanitized.lower()
     assert "Question 1:" in sanitized
     assert "TCP/IP" in sanitized
+    assert {"4", "○", "□"}.isdisjoint(sanitized.splitlines())
+    assert sanitize_ocr_text_for_llm("Question 4: How many sides?\n○\n3\n○\n4\n○\n5") == (
+        "Question 4: How many sides?\n3\n4\n5"
+    )
     cleaned_joined = "\n".join(content_lines(raw))
     assert "None of the above" in cleaned_joined
     assert "12:34" not in cleaned_joined
@@ -1386,3 +1422,271 @@ async def test_blocked_ocr_terms_omitted_from_llm_payload() -> None:
     assert isinstance(sent_text, str)
     for term in ("linkedin", "learning career hub", "pearson", "onvue", "time remaining", "submit"):
         assert term not in sent_text.lower()
+    assert {"4", "○", "□"}.isdisjoint(sent_text.splitlines())
+
+
+def test_detect_visual_figure_white_card_on_grey_page_distinguishes_text_vs_graph() -> None:
+    import cv2
+    import numpy as np
+    from app.detection.classifier import evaluate_text_only_safety
+    from app.detection.ocr import RapidOcrEngine
+    from app.detection.visual import detect_visual_figure
+
+    def _build_card_page(*, with_graph: bool) -> np.ndarray:
+        img = np.full((720, 1280, 3), (242, 244, 247), dtype=np.uint8)  # #F2F4F7
+        # Header bar
+        cv2.rectangle(img, (0, 0), (1280, 52), (226, 230, 238), -1)
+        cv2.putText(img, "Practice Assessment", (28, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (35, 40, 50), 2)
+        # Drop shadow + white card
+        cv2.rectangle(img, (86, 86), (1202, 670), (222, 226, 232), -1)
+        cv2.rectangle(img, (80, 80), (1196, 664), (255, 255, 255), -1)
+        cv2.rectangle(img, (80, 80), (1196, 664), (205, 210, 220), 2)
+        cv2.putText(
+            img,
+            "Question 2: Which protocol operates at Layer 3?",
+            (130, 145),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.85,
+            (24, 26, 32),
+            2,
+        )
+        if with_graph:
+            # Embedded plot inside the white card
+            cv2.line(img, (180, 420), (540, 420), (60, 65, 75), 2)
+            cv2.line(img, (360, 200), (360, 460), (60, 65, 75), 2)
+            cv2.line(img, (200, 440), (520, 220), (210, 45, 45), 4)
+        else:
+            for idx, opt in enumerate(("A. IP", "B. ARP", "C. Ethernet", "D. Hub")):
+                y1 = 195 + idx * 80
+                cv2.rectangle(img, (130, y1), (780, y1 + 58), (255, 255, 255), -1)
+                cv2.rectangle(img, (130, y1), (780, y1 + 58), (210, 215, 225), 2)
+                cv2.circle(img, (158, y1 + 29), 9, (130, 140, 155), 2)
+                cv2.putText(img, opt, (184, y1 + 37), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (28, 30, 36), 2)
+        cv2.rectangle(img, (1010, 585), (1150, 635), (37, 99, 235), -1)
+        cv2.putText(img, "Next", (1050, 618), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2)
+        return img
+
+    ocr = RapidOcrEngine(threads=2)
+    text_card = _build_card_page(with_graph=False)
+    text_details = ocr.extract_details(text_card)
+    text_fig = detect_visual_figure(text_card, text_details.boxes)
+    assert text_fig.has_figure is False, f"False figure on white card MCQ: {text_fig}"
+    safe, reason = evaluate_text_only_safety(
+        text_details.text,
+        has_visual_figure=text_fig.has_figure,
+        ocr_score=text_details.weighted_score or 0.9,
+        min_ocr_score=0.84,
+    )
+    assert safe is True and reason is None
+
+    graph_card = _build_card_page(with_graph=True)
+    graph_details = ocr.extract_details(graph_card)
+    graph_fig = detect_visual_figure(graph_card, graph_details.boxes)
+    assert graph_fig.has_figure is True
+    assert graph_fig.max_contour_dims[0] < 900 and graph_fig.max_contour_dims[1] < 500
+    safe_g, reason_g = evaluate_text_only_safety(
+        graph_details.text,
+        has_visual_figure=graph_fig.has_figure,
+        ocr_score=graph_details.weighted_score or 0.9,
+        min_ocr_score=0.84,
+        figure_detail=graph_fig.detail,
+    )
+    assert safe_g is False and reason_g is not None and reason_g.startswith("has_figure(")
+
+
+@pytest.mark.asyncio
+async def test_live_duplicate_jitter_does_not_supersede_inflight_and_cached_log() -> None:
+    import asyncio
+    import cv2
+    import httpx
+    from app.detection.ocr import OcrResult
+    from app.detection.visual import encode_jpeg
+    from app.llm.client import MultimodalLLMClient
+    from app.metrics import MetricsRegistry
+    from app.processing.worker import ProcessingWorker, _format_decision_log
+    from app.source.buffer import BoundedFrameBuffer
+    from app.storage.repository import InMemoryQuestionRepository
+    from tests.conftest import make_test_config
+
+    # Verify cached_replay formatting emits mode=cached and bytes=0
+    cached_line = _format_decision_log(
+        frame_id=800,
+        decision="cached_replay",
+        settle_elapsed_ms=505.0,
+        settle_mode="fast",
+        ocr_engine="rapidocr",
+        confidence=0.95,
+        classifier_reasons=("readable_prompt",),
+        dedup_similarity=100.0,
+        dedup_phash_distance=0,
+        upload_width=None,
+        upload_height=None,
+        payload_size_bytes=138540,
+    )
+    assert "mode=cached" in cached_line
+    assert "bytes=0" in cached_line
+
+    # Live-style duplicate regression: frame 1 in-flight, frame 2 settles 1.5s later with
+    # phash_dist <= 2, OCR punctuation/digit-label jitter, and a small tooltip.
+    base_jpg = make_question_jpeg(
+        [
+            "Question 14: Which protocol resolves IPv4 addresses to MAC addresses?",
+            "A. ARP",
+            "B. DNS",
+            "C. ICMP",
+            "D. DHCP",
+        ],
+        width=1280,
+        height=720,
+        bg_color=(255, 255, 255),
+    )
+    img2 = decode_jpeg(base_jpg)
+    assert img2 is not None
+    # Tooltip change (>0.2% pixels) keeping dedup phash_dist == 2
+    cv2.rectangle(img2, (480, 180), (570, 208), (230, 232, 238), -1)
+    jitter_jpg = encode_jpeg(img2)
+
+    class _JitterOcr:
+        name = "jitter-stub"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract_text(self, image) -> str:
+            return self.extract_details(image).text
+
+        def extract_details(self, image) -> OcrResult:
+            self.calls += 1
+            if self.calls == 1:
+                txt = (
+                    "Question 14: Which protocol resolves IPv4 addresses to MAC addresses?\n"
+                    "A. ARP\nB. DNS\nC. ICMP\nD. DHCP"
+                )
+            else:
+                # Simulated MJPEG OCR jitter: misread '14' -> '4', dropped '?' and tooltip word
+                txt = (
+                    "Question 4: Which protocol resolves IPv4 addresses to MAC addresses\n"
+                    "A ARP\nB. DNS\nC. ICMP\nD. DHCP\nSave"
+                )
+            return OcrResult(text=txt, boxes=[[0, 0, 700, 140]], scores=[0.95], mean_score=0.95)
+
+    now = 100.0
+    cfg = make_test_config(stability_frames=1, settle_seconds=0.0)
+    cfg.detection.crop_before_ocr = False
+    cfg.detection.retrigger_cooldown_seconds = 0.0
+    cfg.detection.text_detail_min_tiles = 1
+    cfg.llm.text_only_fast_path = True
+    cfg.llm.text_only_min_ocr_score = 0.84
+
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    requests_sent: list[dict] = []
+
+    async def slow_handler(req: httpx.Request) -> httpx.Response:
+        import json
+
+        requests_sent.append(json.loads(req.content.decode("utf-8")))
+        first_started.set()
+        await release_first.wait()
+        return httpx.Response(200, json={"choices": [{"message": {"content": "A"}}]})
+
+    metrics = MetricsRegistry()
+    repo = InMemoryQuestionRepository()
+    async with MultimodalLLMClient(
+        cfg.llm, "Answer.", metrics=metrics, transport=httpx.MockTransport(slow_handler)
+    ) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(cfg.detection, ocr_engine=_JitterOcr(), clock=lambda: now),
+            llm_client=client,
+            repository=repo,
+            metrics=metrics,
+            model_name=cfg.llm.model,
+        )
+        task = asyncio.create_task(worker.run())
+        await asyncio.sleep(0)
+        try:
+            await worker.process_one(1, base_jpg)
+            await asyncio.wait_for(first_started.wait(), timeout=1.0)
+            now = 101.5
+            await worker.process_one(2, jitter_jpg)
+            release_first.set()
+            for _ in range(50):
+                if repo.get_latest_completed() is not None:
+                    break
+                await asyncio.sleep(0.02)
+        finally:
+            release_first.set()
+            worker.stop()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert len(requests_sent) == 1
+    assert metrics.submissions_superseded == 0
+    assert metrics.duplicates_skipped == 1
+
+
+def test_committed_question_number_jitter_dedup_and_equation_swap_distinct() -> None:
+    # 1. Committed "Question 14: What does ARP resolve?" followed by "Question 4: ..."
+    # and unlabeled "What does ARP resolve?" at phash_dist=0 and phash_dist=4 -> deduped.
+    base_hash = 0x123456789ABCDEF0
+    for p_dist, second_hash in ((0, base_hash), (4, base_hash ^ 0xF)):
+        dedup = DuplicateDetector(
+            window_size=50,
+            similarity_threshold=92.0,
+            phash_threshold=4,
+            near_identical_phash_threshold=4,
+            visual_change_phash_threshold=10,
+        )
+        tok = dedup.reserve(
+            normalize_text("Question 14: What does ARP resolve?"),
+            phash=base_hash,
+            question_number="14",
+            prompt_text="what does arp resolve",
+        )
+        assert dedup.commit(tok, answer_id="q-000001", conversation_id="q-000001") is True
+
+        m_jitter = dedup.check_duplicate(
+            normalize_text("Question 4: What does ARP resolve?"),
+            phash=second_hash,
+            question_number="4",
+            prompt_text="what does arp resolve",
+            prompt_is_interrogative=True,
+        )
+        assert m_jitter.is_duplicate is True, f"Failed for phash_dist={p_dist}"
+        assert m_jitter.phash_distance == p_dist
+
+        m_unlabeled = dedup.check_duplicate(
+            normalize_text("What does ARP resolve?"),
+            phash=second_hash,
+            question_number=None,
+            prompt_text="what does arp resolve",
+            prompt_is_interrogative=True,
+        )
+        assert m_unlabeled.is_duplicate is True, f"Failed unlabeled for phash_dist={p_dist}"
+        assert m_unlabeled.phash_distance == p_dist
+
+    # 2. Committed "Question 10: What is 10 + 10?" followed by "Question 11: What is 11 + 11?"
+    # at phash_dist=0 -> NOT deduped.
+    dedup_eq = DuplicateDetector(
+        window_size=50,
+        similarity_threshold=92.0,
+        phash_threshold=4,
+        near_identical_phash_threshold=4,
+        visual_change_phash_threshold=10,
+    )
+    tok_eq = dedup_eq.reserve(
+        normalize_text("Question 10: What is 10 + 10?"),
+        phash=base_hash,
+        question_number="10",
+        prompt_text="what is 10 + 10",
+    )
+    assert dedup_eq.commit(tok_eq, answer_id="q-000001", conversation_id="q-000001") is True
+    m_eq = dedup_eq.check_duplicate(
+        normalize_text("Question 11: What is 11 + 11?"),
+        phash=base_hash,
+        question_number="11",
+        prompt_text="what is 11 + 11",
+        prompt_is_interrogative=True,
+    )
+    assert m_eq.is_duplicate is False

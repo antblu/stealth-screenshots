@@ -32,6 +32,7 @@ detection:
   deduplication: true
   dedup_window_size: 50
   phash_threshold: 4
+  near_identical_phash_threshold: 4
   visual_change_phash_threshold: 10
   text_similarity_threshold: 92.0
   min_question_confidence: 0.6

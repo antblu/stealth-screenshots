@@ -21,7 +21,9 @@ A lightweight, containerized Python 3.12+ application that consumes a continuous
 
 `detection.ocr_backend` accepts `hybrid`, `rapidocr`, and `tesseract`. For local hybrid operation, install Tesseract and the English language data. Adjust `detection.ocr_threads` to control RapidOCR's CPU threads. The default stability check requires two visually similar samples before OCR. The default sends the accepted MJPEG image directly. If you set a crop, make sure it includes the question prompt and any visible choices.
 
-The app starts one LLM submission at a time by default (`llm.max_concurrent_requests: 1`). While it is busy, the newest question replaces any pending question. Automatic retries default to zero and can be enabled with `llm.max_retries`. Question submissions require local OCR. A 429 pauses submissions and retries in that container for the server's `Retry-After` period. Without that header, the cooldown starts at `llm.rate_limit_backoff_base: 10` seconds and grows on repeated rejections.
+The app starts one LLM submission at a time by default (`llm.max_concurrent_requests: 1`). Active requests finish while newer captures replace the single queued submission. The app publishes streamed answers after the provider reports a successful finish. Automatic retries default to zero and can be enabled with `llm.max_retries`. Question submissions require local OCR. A 429 pauses submissions and retries in that container for the server's `Retry-After` period. Without that header, the cooldown starts at `llm.rate_limit_backoff_base: 10` seconds and grows on repeated rejections.
+
+Multi-view submissions include the current capture and up to two recent views from the same question. A new question starts its own conversation. Automatic hands-on progress submissions use the current screenshot.
 
 ### NanoKVM
 
@@ -73,7 +75,7 @@ curl -H "Authorization: Bearer ${SERVER_TOKEN}" http://127.0.0.1:8000/history
 curl -H "Authorization: Bearer ${SERVER_TOKEN}" http://127.0.0.1:8000/metrics
 ```
 
-`/latest`, `/`, and `/latest/text` return the most recent non-empty completed LLM output once available. While the first detected question is still pending, `/latest` returns HTTP 202 and `/` and `/latest/text` return HTTP 204. Older answers and failed attempts are available through `/history` and `/questions/{id}`. Each submitted question has its own `conversation_id`.
+`/latest`, `/`, and `/latest/text` return the most recent completed answer. When a terminal task has no remaining commands, `/latest` returns a completed record with no answer text and the plain-text endpoints return HTTP 204. While the first detected question is pending, `/latest` returns HTTP 202 and the plain-text endpoints return HTTP 204. Older answers and failed attempts are available through `/history` and `/questions/{id}`. Each submitted question has its own `conversation_id`.
 
 Use `detection_reasons`, `ocr_fallbacks`, and `ocr_p95_ms` in `/metrics` to distinguish stability, OCR, and deduplication decisions. Use `submissions_superseded`, `llm_http_attempts`, and `llm_rate_limited` to distinguish replacement of pending questions from requests the LLM rejected. `frame_to_upload_p50_ms` and `frame_to_upload_p95_ms` measure from receipt of the accepted frame to the first completed client upload for requests that returned an answer. They can exclude the time between the first and second distinct frames and any upstream delay.
 

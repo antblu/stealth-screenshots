@@ -155,6 +155,175 @@ def _print_records(records: list[MatrixRecord]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_pbq_sends_the_instructions_and_terminal_to_the_vision_model(
+    monkeypatch: pytest.MonkeyPatch, shared_rapidocr: RapidOcrEngine,
+) -> None:
+    detection = _load_prod_detection_config(monkeypatch)
+    llm = LLMConfig(
+        endpoint="https://llm.example.com/v1/chat/completions",
+        model="vision-model",
+        fast_model="text-model",
+        text_only_fast_path=True,
+        text_only_min_ocr_score=0.0,
+    )
+    with Image.open(io.BytesIO(_render_ui_frame([
+        "Partition the new disk.",
+        "Extend the logical volume and resize the filesystem.",
+    ], content_left=100, content_top=260, font_size=31))) as image:
+        draw = ImageDraw.Draw(image)
+        draw.rectangle([930, 128, 1870, 1010], fill=(25, 26, 30))
+        draw.text((960, 210), "student@vm:~$", fill="white", font=ImageFont.load_default(size=30))
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=92)
+        frame = buffer.getvalue()
+
+    sent_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    repository = InMemoryQuestionRepository()
+    async with MultimodalLLMClient(llm, "Answer.", transport=httpx.MockTransport(handler)) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(),
+            detector=QuestionDetector(detection, ocr_engine=shared_rapidocr),
+            llm_client=client,
+            repository=repository,
+            metrics=MetricsRegistry(),
+            model_name=llm.model,
+        )
+        await worker.process_one(1, frame)
+        await worker.process_one(2, frame)
+
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["model"] == "vision-model"
+    image_part = sent_payloads[0]["messages"][-1]["content"][0]
+    assert image_part["type"] == "image_url"
+    image_url = image_part["image_url"]["url"]
+    with Image.open(io.BytesIO(base64.b64decode(image_url.split(",", 1)[1]))) as uploaded:
+        assert uploaded.size == (1280, 720)
+        assert all(channel > 220 for channel in uploaded.getpixel((550, 220)))
+        assert all(channel < 40 for channel in uploaded.getpixel((1200, 220)))
+    latest = repository.get_latest_completed()
+    assert latest is not None and latest.submission_mode == "vision"
+
+
+def _render_hands_on_frame(terminal_lines: list[str]) -> bytes:
+    instructions = [
+        "Performance-based task",
+        "Grow the /data Filesystem",
+        "Add the new disk to the existing volume group.",
+        "Extend the logical volume for /data to 40 GiB.",
+        "Grow the ext4 filesystem to use all 40 GiB.",
+        "Verify the filesystem size and click Submit.",
+    ]
+    with Image.open(io.BytesIO(_render_ui_frame(
+        instructions, content_left=80, content_top=235, font_size=30,
+    ))) as image:
+        draw = ImageDraw.Draw(image)
+        draw.rectangle([930, 155, 1890, 980], fill=(25, 26, 30))
+        font = ImageFont.load_default(size=32)
+        for index, line in enumerate(terminal_lines):
+            draw.text((970, 210 + 51 * index), line, fill="white", font=font)
+        draw.rectangle([80, 770, 250, 835], fill=(30, 80, 160))
+        draw.text((112, 785), "Submit", fill="white", font=font)
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=94)
+        return output.getvalue()
+
+
+def _hands_on_replay() -> list[tuple[bytes, int]]:
+    initial = ["root@files01:~#"]
+    intermediate = [
+        "root@files01:~# lvs",
+        "lv_data vg_data 40.00g",
+        "root@files01:~# df -h /data",
+        "Filesystem Size Used Avail Mounted on",
+        "/dev/mapper/vg_data-lv_data 20G 10G 10G /data",
+        "root@files01:~#",
+    ]
+    complete = [
+        "root@files01:~# resize2fs /dev/vg_data/lv_data",
+        "The filesystem was resized successfully.",
+        "root@files01:~# df -h /data",
+        "Filesystem Size Used Avail Mounted on",
+        "/dev/mapper/vg_data-lv_data 40G 10G 30G /data",
+        "root@files01:~#",
+    ]
+    return [
+        (_render_hands_on_frame(initial), 1),
+        (_render_hands_on_frame(["root@files01:~# lvex"]), 1),
+        (_render_hands_on_frame(intermediate), 2),
+        (_render_hands_on_frame([*intermediate[:-1], "root@files01:~# resize2"]), 2),
+        (_render_hands_on_frame(complete), 3),
+        (_render_hands_on_frame(complete), 3),
+        (_render_ui_frame(["Keep these display settings?", "Keep changes", "Revert"]), 3),
+        (_render_ui_frame(["Google", "All Images Videos News Shopping", "What is an example question?"]), 3),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hands_on_replay_coalesces_duplicates_and_keeps_only_complete_answers(
+    monkeypatch: pytest.MonkeyPatch, shared_rapidocr: RapidOcrEngine,
+) -> None:
+    detection = _load_prod_detection_config(monkeypatch, stability_frames=2)
+    llm = LLMConfig(endpoint="https://llm.example.com/v1/chat/completions", model="vision", stream=True)
+    canned = ("lsblk -f\nvgs\nlvs", "resize2fs /dev/vg_data/lv_data", None)
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        index = len(requests) - 1
+        if index == 2:
+            chunks = ("[NO_", "COMMANDS]")
+        elif index == 1:
+            chunks = ("1. resize2fs /dev/vg_data/lv_data",)
+        else:
+            chunks = (canned[index] if index < len(canned) else "chmod 4755 /usr",)
+        events = []
+        for chunk in chunks:
+            data = {"id": f"resp_{index}", "choices": [{"delta": {"content": chunk}}]}
+            events.append(f"data: {json.dumps(data)}\n\n")
+        stream = "".join(events)
+        finish = "stop" if index < len(canned) else "finish_reason_unspecified"
+        terminal = {"choices": [{"delta": {}, "finish_reason": finish}]}
+        stream += f"data: {json.dumps(terminal)}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+
+    metrics = MetricsRegistry()
+    repository = InMemoryQuestionRepository()
+    events = repository.subscribe()
+    detector = QuestionDetector(detection, ocr_engine=shared_rapidocr)
+    async with MultimodalLLMClient(llm, "Answer.", metrics=metrics, transport=httpx.MockTransport(handler)) as client:
+        worker = ProcessingWorker(
+            buffer=BoundedFrameBuffer(), detector=detector, llm_client=client,
+            repository=repository, metrics=metrics, model_name=llm.model,
+        )
+        for index, (jpeg, count) in enumerate(_hands_on_replay()):
+            await worker.process_one(2 * index + 1, jpeg)
+            await worker.process_one(2 * index + 2, jpeg)
+            assert len(requests) == count, metrics.snapshot()["detection_reasons"]
+            assert repository.get_latest_completed().answer_text == canned[count - 1]
+
+        assert len({record.conversation_id for record in repository.list_history()}) == 1
+        assert all(record.submission_mode == "vision" for record in repository.list_history())
+        assert all(
+            len(json.loads(request.content)["messages"][-1]["content"]) == 1 for request in requests
+        )
+        assert len({request.headers["X-Request-ID"] for request in requests}) == 3
+        failed = await worker.force_capture()
+        assert failed.status == "failed" and failed.answer_text is None
+        assert "without a complete answer" in failed.error
+        assert repository.get_latest_completed().answer_text == canned[-1]
+        while not events.empty():
+            event = events.get_nowait()
+            assert event["event"] != "answer_delta"
+            assert "[NO_" not in json.dumps(event)
+            assert "chmod 4755 /usr" not in json.dumps(event)
+
+
+@pytest.mark.asyncio
 async def test_exam_matrix_formats_and_layouts(
     monkeypatch: pytest.MonkeyPatch, shared_rapidocr: RapidOcrEngine
 ) -> None:
@@ -781,6 +950,68 @@ async def test_exam_matrix_behaviors_and_faults(
         ocr_summary="displaced q1 re-accepted",
         crop_info="ok",
         passed=(len(sent_q) == 3 and worker2._metrics.submissions_superseded == 1),
+    ))
+
+    # 8c. White card (#FFFFFF) on #F2F4F7 page: pure-text MCQ -> text_only, with graph -> vision
+    def _make_card_slide(*, with_graph: bool) -> bytes:
+        cimg = Image.new("RGB", (1920, 1080), (242, 244, 247))
+        cd = ImageDraw.Draw(cimg)
+        cd.rectangle([0, 0, 1920, 80], fill=(222, 225, 230))
+        cd.rectangle([0, 1032, 1920, 1080], fill=(32, 36, 44))
+        cd.rectangle([148, 128, 1772, 952], fill=(224, 228, 235))
+        cd.rectangle([140, 120, 1764, 944], fill=(255, 255, 255), outline=(200, 206, 218), width=2)
+        cfont = ImageFont.load_default(size=28)
+        cd.text((200, 175), "Question 15: Which equation matches the relationship?", fill=(22, 24, 28), font=cfont)
+        if with_graph:
+            cd.line([(240, 560), (760, 560)], fill=(70, 75, 85), width=2)
+            cd.line([(500, 260), (500, 620)], fill=(70, 75, 85), width=2)
+            cd.line([(280, 590), (720, 300)], fill=(210, 45, 45), width=4)
+        else:
+            for idx, opt in enumerate(("A. TCP", "B. UDP", "C. ARP", "D. DNS")):
+                oy1 = 250 + idx * 92
+                cd.rectangle([200, oy1, 1000, oy1 + 68], fill=(255, 255, 255), outline=(205, 210, 220), width=2)
+                cd.ellipse([226, oy1 + 22, 250, oy1 + 46], outline=(120, 130, 145), width=2)
+                cd.text((272, oy1 + 18), opt, fill=(22, 24, 28), font=cfont)
+        cd.rectangle([1540, 860, 1710, 916], fill=(37, 99, 235))
+        cd.text((1592, 874), "Next", fill=(255, 255, 255), font=cfont)
+        cbuf = io.BytesIO()
+        cimg.save(cbuf, format="JPEG", quality=90)
+        return cbuf.getvalue()
+
+    card_text_res = QuestionDetector(det_cfg, ocr_engine=shared_rapidocr).evaluate_frame(
+        _make_card_slide(with_graph=False)
+    )
+    card_graph_res = QuestionDetector(det_cfg, ocr_engine=shared_rapidocr).evaluate_frame(
+        _make_card_slide(with_graph=True)
+    )
+    card_text_ok, _ = evaluate_text_only_safety(
+        card_text_res.raw_text,
+        has_visual_figure=card_text_res.has_visual_figure,
+        ocr_score=card_text_res.ocr_weighted_score or card_text_res.ocr_mean_score,
+        min_ocr_score=0.84,
+        figure_detail=card_text_res.figure_detail,
+    )
+    card_graph_ok, card_graph_reason = evaluate_text_only_safety(
+        card_graph_res.raw_text,
+        has_visual_figure=card_graph_res.has_visual_figure,
+        ocr_score=card_graph_res.ocr_weighted_score or card_graph_res.ocr_mean_score,
+        min_ocr_score=0.84,
+        figure_detail=card_graph_res.figure_detail,
+    )
+    records.append(MatrixRecord(
+        scenario="8c_white_card_text_vs_graph",
+        expected="TEXT+GRAPH",
+        actual=f"text_fig={card_text_res.has_visual_figure}, graph_fig={card_graph_res.has_visual_figure} ({card_graph_reason})",
+        ocr_summary=f"text_only={card_text_ok}, graph_vision={not card_graph_ok}",
+        crop_info=f"{card_graph_res.upload_width}x{card_graph_res.upload_height}",
+        passed=(
+            card_text_res.should_process
+            and not card_text_res.has_visual_figure
+            and card_text_ok
+            and card_graph_res.should_process
+            and card_graph_res.has_visual_figure
+            and not card_graph_ok
+        ),
     ))
 
     _print_records(records)

@@ -184,13 +184,13 @@ class InMemoryQuestionRepository:
         self,
         question_id: str,
         *,
-        answer_text: str,
+        answer_text: str | None,
         latency_ms: float,
         model: str | None = None,
     ) -> QuestionRecord | None:
         with self._lock:
             record = self._records.get(question_id)
-            if record is None:
+            if record is None or record.status != "pending":
                 return None
             record.status = "completed"
             record.answer_text = answer_text
@@ -213,8 +213,7 @@ class InMemoryQuestionRepository:
             if (
                 source is None
                 or source.status != "completed"
-                or source.answer_text is None
-                or not source.answer_text.strip()
+                or (source.answer_text is not None and not source.answer_text.strip())
             ):
                 return None
             self._seq += 1
@@ -250,9 +249,10 @@ class InMemoryQuestionRepository:
     ) -> QuestionRecord | None:
         with self._lock:
             record = self._records.get(question_id)
-            if record is None:
+            if record is None or record.status != "pending":
                 return None
             record.status = "failed"
+            record.answer_text = None
             record.error = error
             record.latency_ms = latency_ms
             record.completed_at = datetime.now(timezone.utc)
@@ -274,8 +274,7 @@ class InMemoryQuestionRepository:
                 if (
                     record is not None
                     and record.status == "completed"
-                    and record.answer_text is not None
-                    and record.answer_text.strip() != ""
+                    and (record.answer_text is None or record.answer_text.strip())
                 ):
                     return record
             return None

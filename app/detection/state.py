@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -23,7 +23,8 @@ from app.detection.classifier import (
     has_visual_cue,
 )
 from app.detection.ocr import OcrEngine, OcrResult, create_ocr_engine, extract_ocr_details
-from app.detection.similarity import DuplicateDetector, normalize_text
+from app.detection.similarity import DuplicateDetector, DuplicateMatch, normalize_text
+from app.detection.terminal import HandsOnFrame
 from app.detection.visual import (
     VisualFigureResult,
     apply_ignore_regions,
@@ -75,6 +76,7 @@ class DetectionResult:
     replay_answer_id: str | None = None
     replay_conversation_id: str | None = None
     is_continuation: bool = False
+    is_pbq: bool = False
     continuation_conversation_id: str | None = None
     ocr_mean_score: float = 0.0
     ocr_weighted_score: float = 0.0
@@ -139,6 +141,7 @@ class QuestionDetector:
             window_size=config.dedup_window_size,
             similarity_threshold=config.text_similarity_threshold,
             phash_threshold=config.phash_threshold,
+            near_identical_phash_threshold=config.near_identical_phash_threshold,
             visual_change_phash_threshold=config.visual_change_phash_threshold,
         )
         self.state = DetectionState()
@@ -147,9 +150,10 @@ class QuestionDetector:
         self._active_token: str | None = None
         self._displayed_answer_id: str | None = None
         self._last_active_mono: float | None = None
-        self._last_active_normalized: str = ""
         self._last_active_token: str | None = None
         self._last_active_conversation_id: str | None = None
+        self._hands_on_frame: HandsOnFrame | None = None
+        self._completed_hands_on_frame: HandsOnFrame | None = None
         self._near_misses: deque[dict[str, Any]] = deque(
             maxlen=max(1, config.near_miss_buffer_size)
         )
@@ -199,8 +203,10 @@ class QuestionDetector:
                 answer_id=answer_id,
                 conversation_id=conversation_id,
             )
-            if committed and answer_id is not None:
-                self._displayed_answer_id = answer_id
+            if committed and token == self._active_token:
+                if answer_id is not None:
+                    self._displayed_answer_id = answer_id
+                self._completed_hands_on_frame = self._hands_on_frame
             if committed and conversation_id is not None and token == self._last_active_token:
                 self._last_active_conversation_id = conversation_id
             return committed
@@ -290,31 +296,35 @@ class QuestionDetector:
             }
         )
 
-    def _is_scroll_continuation_locked(self, view: QuestionView, now: float) -> bool:
+    def _classify_followup_locked(
+        self, view: QuestionView, now: float,
+    ) -> Literal["scroll_continuation", "new_question"] | None:
         if not self._config.scroll_continuation_enabled:
-            return False
-        if self._last_active_mono is None:
-            return False
+            return None
+        active = self._active_question
+        if active is None or self._last_active_conversation_id is None or self._last_active_mono is None:
+            return None
         if (now - self._last_active_mono) > self._config.scroll_continuation_window_seconds:
-            return False
-        reasons = set(view.classification.reasons)
-        if "text_too_short" in reasons or "feedback_screen" in reasons or "ui_menu" in reasons:
-            return False
-        if not view.classification.prompt and view.classification.choice_count < 2:
-            return False
-        if view.classification.choice_count >= 2 or view.classification.confidence >= 0.30:
-            return True
-        prev_lines = {
-            line.strip()
-            for line in self._last_active_normalized.splitlines()
-            if len(line.strip()) >= 12
-        }
-        curr_lines = {
-            line.strip()
-            for line in view.normalized.splitlines()
-            if len(line.strip()) >= 12
-        }
-        return bool(prev_lines and curr_lines and (prev_lines & curr_lines) and len(view.normalized) >= 24)
+            return None
+        candidate = view.classification
+        reasons = set(candidate.reasons)
+        if reasons.intersection({"text_too_short", "feedback_screen", "ui_menu", "non_question_screen"}):
+            return None
+        has_choices = candidate.choice_count >= 2
+        has_stem = "readable_prompt" in reasons or "question_label" in reasons
+        if candidate.number is not None and candidate.number != active.number:
+            return "new_question" if has_stem or has_choices else None
+        current_prompt, _ = self._prompt_key(candidate)
+        active_prompt, _ = self._prompt_key(active)
+        if current_prompt:
+            if current_prompt == active_prompt:
+                return "scroll_continuation"
+            if has_stem or has_choices:
+                return "new_question"
+            return None
+        if has_choices:
+            return "scroll_continuation"
+        return None
 
     def prepare_manual_upload(
         self, jpeg_bytes: bytes, *, full_resolution: bool = False
@@ -367,6 +377,7 @@ class QuestionDetector:
         with self._lock:
             released = self._dedup.release(token)
             if released and self._active_token == token:
+                self._hands_on_frame = self._completed_hands_on_frame
                 self._active_token = None
                 self._active_question = None
                 if self._last_active_token == token:
@@ -723,19 +734,47 @@ class QuestionDetector:
         )
 
         with self._lock:
-            match = self._dedup.check_duplicate(
-                view.normalized,
-                phash=dedup_phash,
-                question_number=view.classification.number,
-                prompt_text=prompt_key,
-                prompt_is_interrogative=prompt_is_interrogative,
-                similarity_threshold=similarity_threshold,
-                allow_visual_override=(
-                    view.figure_result.has_figure or has_visual_cue(view.clean_text)
-                ),
+            hands_on = (
+                HandsOnFrame.from_ocr(view.classification, view.ocr_result)
+                if view.classification.is_pbq and view.classification.is_question
+                else None
             )
-            is_continuation = False
-            continuation_conversation_id: str | None = None
+            previous_hands_on = self._hands_on_frame
+            same_task = (
+                hands_on is not None and previous_hands_on is not None
+                and hands_on.same_task(previous_hands_on)
+            )
+            hands_on_progress = bool(
+                same_task and hands_on.has_new_output(previous_hands_on)
+            )
+            if same_task and not hands_on_progress:
+                self.state.duplicates_skipped += 1
+                return DetectionResult(
+                    should_process=False, reason="duplicate_question", is_duplicate=True,
+                    classifier_reasons=tuple(view.classification.reasons),
+                    raw_text=view.raw_text, confidence=view.classification.confidence,
+                    ocr_ms=ocr_ms, used_ocr_fallback=used_ocr_fallback,
+                    ocr_engine=ocr_engine_used, settle_mode=settle_mode,
+                    settle_elapsed_ms=settle_elapsed_ms,
+                )
+            if hands_on is not None or "non_question_screen" in view.classification.reasons:
+                match = DuplicateMatch(is_duplicate=False)
+            else:
+                match = self._dedup.check_duplicate(
+                    view.normalized,
+                    phash=dedup_phash,
+                    question_number=view.classification.number,
+                    prompt_text=prompt_key,
+                    prompt_is_interrogative=prompt_is_interrogative,
+                    similarity_threshold=similarity_threshold,
+                    allow_visual_override=(
+                        view.figure_result.has_figure or has_visual_cue(view.clean_text)
+                    ),
+                )
+            continuation_conversation_id = (
+                self._last_active_conversation_id if hands_on_progress else None
+            )
+            is_continuation = continuation_conversation_id is not None
             if match.is_duplicate or not view.classification.is_question:
                 if match.is_duplicate:
                     self.state.duplicates_skipped += 1
@@ -747,8 +786,10 @@ class QuestionDetector:
                     ):
                         self._displayed_answer_id = matched.answer_id
                         self._active_question = view.classification
+                        self._active_token = None
+                        self._hands_on_frame = None
+                        self._completed_hands_on_frame = None
                         self._last_active_mono = now
-                        self._last_active_normalized = view.normalized
                         self._last_active_token = None
                         self._last_active_conversation_id = matched.conversation_id
                         return DetectionResult(
@@ -780,11 +821,16 @@ class QuestionDetector:
                             figure_detail=view.figure_result.detail,
                             clean_text=view.clean_text,
                         )
-                elif self._is_scroll_continuation_locked(view, now):
+                followup = (
+                    self._classify_followup_locked(view, now)
+                    if not match.is_duplicate and self._hands_on_frame is None
+                    else None
+                )
+                if followup == "scroll_continuation":
                     is_continuation = True
                     continuation_conversation_id = self._last_active_conversation_id
 
-                if not is_continuation:
+                if not is_continuation and followup != "new_question":
                     rej_reason = "duplicate_question" if match.is_duplicate else "not_a_question"
                     self._record_near_miss_locked(
                         reason=rej_reason,
@@ -831,21 +877,33 @@ class QuestionDetector:
                 question_number=view.classification.number,
                 prompt_text=prompt_key,
             )
-            self._active_question = view.classification
+            if not is_continuation or hands_on_progress:
+                self._active_question = view.classification
             self._active_token = dedup_token
+            self._hands_on_frame = hands_on
+            if not hands_on_progress:
+                self._completed_hands_on_frame = None
             self._last_active_mono = now
-            self._last_active_normalized = view.normalized
+            self._last_active_token = dedup_token
             if not is_continuation:
-                self._last_active_token = dedup_token
                 self._last_active_conversation_id = None
             self.state.questions_detected += 1
 
         accepted_mono = time.perf_counter()
+        upload_crop = self._config.upload_crop
+        if (
+            view.classification.is_pbq
+            and upload_crop is not None
+            and upload_crop.mode == "content"
+            and not upload_crop.respect_ignore_regions
+        ):
+            # The instructions and live terminal can occupy separate panes.
+            upload_crop = upload_crop.model_copy(update={"mode": "full"})
         upload_bytes, upload_media_type, used_fallback, upload_w, upload_h = (
             prepare_upload_image_details(
                 full_image,
                 detection_crop=self._config.crop,
-                upload_crop=self._config.upload_crop,
+                upload_crop=upload_crop,
                 detection_image=image,
                 ignore_regions=content_ignore_regions,
                 chrome_regions=content_chrome_regions,
@@ -854,7 +912,11 @@ class QuestionDetector:
         prepared_mono = time.perf_counter()
         return DetectionResult(
             should_process=True,
-            reason="scroll_continuation" if is_continuation else "new_question_detected",
+            reason=(
+                "hands_on_progress" if hands_on_progress
+                else "scroll_continuation" if is_continuation
+                else "new_question_detected"
+            ),
             raw_text=view.raw_text,
             normalized_text=view.normalized,
             confidence=view.classification.confidence,
@@ -876,6 +938,7 @@ class QuestionDetector:
             upload_height=upload_h,
             dedup_token=dedup_token,
             is_continuation=is_continuation,
+            is_pbq=hands_on is not None,
             continuation_conversation_id=continuation_conversation_id,
             ocr_mean_score=view.ocr_result.mean_score,
             ocr_weighted_score=(

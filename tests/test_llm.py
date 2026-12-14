@@ -10,6 +10,7 @@ import pytest
 
 from app.config import LLMConfig
 from app.llm.client import (
+    ChatView,
     LLMClientError,
     MultimodalLLMClient,
     build_chat_payload,
@@ -17,6 +18,26 @@ from app.llm.client import (
 )
 from app.metrics import MetricsRegistry
 from tests.conftest import make_question_jpeg
+
+
+def test_multi_view_payload_keeps_only_recent_views_in_their_original_modality() -> None:
+    payload = build_chat_payload(
+        jpeg_bytes=b"current image",
+        model="test-model",
+        system_prompt="Answer.",
+        prior_views=(
+            ChatView(b"expired image", "image/jpeg", "expired answer"),
+            ChatView(b"unsent image", "image/jpeg", "first answer", text_content="OCR prompt"),
+            ChatView(b"recent image", "image/jpeg", None),
+        ),
+    )
+    _, text_turn, answer_turn, image_turn = payload["messages"]
+    assert text_turn == {"role": "user", "content": "OCR prompt"}
+    assert answer_turn == {"role": "assistant", "content": "first answer"}
+    assert [
+        base64.b64decode(part["image_url"]["url"].split(",", 1)[1])
+        for part in image_turn["content"]
+    ] == [b"recent image", b"current image"]
 
 
 def test_build_chat_payload_exact_structure() -> None:
@@ -181,6 +202,7 @@ async def test_llm_client_streams_sse_deltas_and_falls_back_to_json() -> None:
                     (
                         b'data: {"choices":[{"delta":{"content":"B. "}}]}\n\n',
                         b'data: {"choices":[{"delta":{"content":"42"}}]}\n\n',
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
                         b"data: [DONE]\n\n",
                     )
                 ),
@@ -206,6 +228,38 @@ async def test_llm_client_streams_sse_deltas_and_falls_back_to_json() -> None:
 
         resp2 = await client.answer_question(make_question_jpeg(["Fallback?"]))
         assert resp2.text == "Fallback JSON"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finish_reason", "done", "error"),
+    [
+        ("stop", False, None),
+        ("finish_reason_unspecified", True, "without a complete answer"),
+        ("length", True, "without a complete answer"),
+        (None, True, "before completion"),
+        (None, False, "before completion"),
+    ],
+)
+async def test_sse_finish_reason_controls_whether_answer_is_complete(
+    finish_reason: str | None, done: bool, error: str | None,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        event = {
+            "choices": [{"delta": {"content": "1. Inspect"}, "finish_reason": finish_reason}],
+        }
+        stream = f"data: {json.dumps(event)}\n\n"
+        if done:
+            stream += "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=stream)
+
+    cfg = LLMConfig(endpoint="https://llm.example.com/v1/chat/completions", model="vision", stream=True)
+    async with MultimodalLLMClient(cfg, "Answer.", transport=httpx.MockTransport(handler)) as client:
+        if error is None:
+            assert (await client.answer_question(text_only_content="What do you see?")).text == "1. Inspect"
+        else:
+            with pytest.raises(LLMClientError, match=error):
+                await client.answer_question(text_only_content="What do you see?")
 
 
 @pytest.mark.asyncio
@@ -268,9 +322,8 @@ async def test_tiered_routing_fast_model_for_text_only_and_fallback_on_429_and_t
 
 
 @pytest.mark.asyncio
-async def test_superseded_during_sse_streaming_raises_superseded_without_wrapping() -> None:
+async def test_new_capture_does_not_interrupt_an_active_sse_stream() -> None:
     import asyncio
-    from app.llm.client import LLMRequestSuperseded
     from app.metrics import MetricsRegistry
 
     superseded = asyncio.Event()
@@ -280,7 +333,7 @@ async def test_superseded_during_sse_streaming_raises_superseded_without_wrappin
         async def __aiter__(self):
             yield b'data: {"choices":[{"delta":{"content":"Part 1 "}}]}\n\n'
             superseded.set()
-            yield b'data: {"choices":[{"delta":{"content":"Part 2"}}]}\n\n'
+            yield b'data: {"choices":[{"delta":{"content":"Part 2"},"finish_reason":"stop"}]}\n\n'
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -298,10 +351,10 @@ async def test_superseded_during_sse_streaming_raises_superseded_without_wrappin
     async with MultimodalLLMClient(
         cfg, "Answer only.", metrics=metrics, transport=httpx.MockTransport(handler)
     ) as client:
-        with pytest.raises(LLMRequestSuperseded) as exc_info:
-            await client.answer_question(
-                make_question_jpeg(["Question 1: Test?"]),
-                superseded=superseded,
-            )
-    assert exc_info.value.attempted is True
+        response = await client.answer_question(
+            make_question_jpeg(["Question 1: Test?"]),
+            superseded=superseded,
+        )
+    assert response.text == "Part 1 Part 2"
+    assert metrics.llm_requests_succeeded == 1
     assert metrics.llm_requests_failed == 0
